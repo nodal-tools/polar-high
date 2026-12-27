@@ -3912,6 +3912,43 @@ class _LaggedSource:
         return keys.cast(dict(self.frame.select(*self.dims).schema), strict=False)
 
 
+class _SummedSource:
+    """A named Param one of whose dims a :func:`Sum` took away, as an entry of ``_Term.param_sources``.
+
+    A coefficient of the term adds up values of several labels, so ``WarmProblem.update_param`` cannot
+    place new values by label.  The entry stays so that it can say so, instead of doing nothing.  It lets go
+    of the Param after a warm build (:meth:`release`)."""
+
+    __slots__ = ("name", "param_dims", "frame_of")
+    # It asks no label of the term's rows.
+    dims: tuple[str, ...] = ()
+
+    def __init__(self, param: Param):
+        self.name = param.name
+        self.param_dims = param.dims
+        self.frame_of: Param | None = param
+
+    def release(self) -> None:
+        """Keep only the name: the Param can be large, and the build was the last to read its values."""
+        self.frame_of = None
+
+    @property
+    def frame(self) -> pl.DataFrame | None:
+        return None if self.frame_of is None else self.frame_of.frame
+
+
+def _sources_after_sum(sources: list | None, over: set[str]) -> list | None:
+    """``_Term.param_sources`` after a Sum over ``over``.  A Param without a name is dropped with its dims:
+    nothing can track it."""
+    out = []
+    for p, s in sources or ():
+        if over.isdisjoint(p.dims):
+            out.append((p.after_sum(over) if isinstance(p, _LaggedSource) else p, s))
+        elif p.name is not None:
+            out.append((_SummedSource(p.param if isinstance(p, _LaggedSource) else p), s))
+    return out or None
+
+
 def _split_terms(terms: dict, side: str) -> tuple[Expr | None, Param | float]:
     """Sort {label: term} into (variable Expr, constant Param-or-float).
     Variable terms are summed into a single Expr; constant terms are
@@ -4273,18 +4310,9 @@ def Sum(expr, over: tuple[str, ...] | str | None = None, where: pl.DataFrame | N
         # If the Sum collapses any of the source-Param's dim columns,
         # multiple cells (with different param values) get merged into
         # one — we can no longer recover the per-cell param contribution
-        # from the aggregated coef.  In that case we must drop the
-        # tracking metadata.  Tracking survives only when every source
-        # Param's dim_signature is contained in ``keep``.
-        psrc = t.param_sources
-        if psrc is not None and over:
-            over_set = set(over)
-            survivors = [
-                (p.after_sum(over_set) if isinstance(p, _LaggedSource) else p, s)
-                for (p, s) in psrc
-                if not any(d in over_set for d in p.dims)
-            ]
-            psrc = survivors if survivors else None
+        # from the aggregated coef.  Such a named Param stays as a
+        # :class:`_SummedSource`.
+        psrc = _sources_after_sum(t.param_sources, set(over)) if over else t.param_sources
         shares = _term_shares_cols(t)
         reduced = [d for d in term_dims if d not in keep]
         if not _sum_groups_are_single_rows(t, reduced):
@@ -8732,6 +8760,12 @@ def _warm_pre_run_ranges(p: Problem, m: Any, opts: Mapping[str, Any] | None) -> 
     return ranges
 
 
+_UNKNOWN_LABELS = (
+    "a cell of its term does not tell which value of the Param it has (a Sum took away one of the Param's "
+    "dims, or a Lag took the value from a step that the row does not tell)"
+)
+
+
 class WarmProblem:
     """Warm-update wrapper around a :class:`Problem`.
 
@@ -8826,9 +8860,9 @@ class WarmProblem:
         #                                multiplies or divides by the
         #                                ratio)
         self._param_cells: dict[str, dict] = {}
-        # Params with a cell whose labels cannot be told after a Lag:
-        # :meth:`update_param` refuses them.
-        self._unknown_lag_params: set[str] = set()
+        # Declared Params that some matrix cell depends on in a way that
+        # :meth:`update_param` cannot follow, with the reason it gives.
+        self._untracked_params: dict[str, str] = {}
         # Output-flag preference set via :meth:`set_output_flag` BEFORE the
         # first solve().  ``None`` means "leave HiGHS at its default"; once
         # the handle is built the flag is applied immediately and this
@@ -9774,15 +9808,20 @@ class WarmProblem:
           Param to the objective, to row bounds (RHS) or to column bounds
           are NOT updated, nor are cells reached through an anonymous
           composite Param that carries no link to ``param_name``.  The
-          caller must ensure the Param reaches the LP only through tracked
-          cells; a Param with zero tracked cells is a silent no-op.
+          caller must ensure that the Param reaches the LP only through
+          the matrix.  When no cell of the matrix depends on it, nothing
+          happens.
         * Values are matched to the cells **by the Param's dim labels**
           (a join on the labels recorded at build); cells whose labels are
           missing from ``new_param`` get ``0.0``.  A Param whose labels
           shifted (e.g. a rolled time axis) is therefore misplaced, not
-          re-aligned by position.
-        * Inside a :func:`Lag` a cell gets the value of the step it came
-          from; where a row does not tell that step, this raises.
+          re-aligned by position.  Inside a :func:`Lag` a cell gets the
+          value of the step it came from.
+        * Where a cell does not tell its label, because a :func:`Sum` took
+          away one of the Param's dims or a Lag looks at several steps,
+          this raises, and the LP stays as it is.  One case is known
+          still: when all old values were equal, a number (not a Param)
+          can replace them.
         * Values are in user space; the cached factors carry the Layer-2
           side vectors, and the small-value floor is judged on the
           user-space magnitude, as at build.
@@ -9795,17 +9834,14 @@ class WarmProblem:
                 f"call declare_mutable({param_name!r}) before the first "
                 f"solve(). Declared: {sorted(self._mutable_params)}"
             )
-        if param_name in self._unknown_lag_params:
+        if param_name in self._untracked_params:
             raise ValueError(
-                f"update_param({param_name!r}): the Param is inside a Lag, and a row of its term does not "
-                "tell which step the value came from (the lag frame gives a step several source steps, or "
-                "a Sum took away a dim that the source step depends on).  Rebuild the Problem with the new "
-                "values instead."
+                f"update_param({param_name!r}): {self._untracked_params[param_name]}.  Rebuild the Problem "
+                "with the new values instead."
             )
         cells = self._param_cells.get(param_name)
         if cells is None or cells["rows"].size == 0:
-            # Param was tracked but never reached an LP cell (e.g. its
-            # term was dropped by Sum aggregating away its dims).
+            # No cell of the matrix depends on the Param.
             return
 
         rows = cells["rows"]
@@ -9829,6 +9865,11 @@ class WarmProblem:
         if isinstance(new_param, (int, float)):
             new_vals = np.full(n, float(new_param), dtype=np.float64)
         elif isinstance(new_param, Param):
+            if cells["labels_unknown"]:
+                raise ValueError(
+                    f"update_param({param_name!r}): {_UNKNOWN_LABELS}.  All its old values were equal, so a "
+                    "single number can replace them.  Rebuild the Problem with the new values instead."
+                )
             sig = cells["dim_signature"]
             if tuple(new_param.dims) != sig:
                 raise ValueError(
@@ -10361,6 +10402,27 @@ class WarmProblem:
         _rf = p._layer2_row_factor
         _cf = p._layer2_col_factor
         track_acc: dict[str, list[dict]] = {}
+
+        def track_common_value(source, direction, rows, cols, coefs) -> None:
+            """Track cells whose labels of the Param are not known.  With one value under all labels each
+            coefficient is that value times (or 1 / value times) a known factor, enough for a scalar update."""
+            frame = source.frame
+            values = [] if frame is None else frame["value"].unique().to_list()
+            old = float(values[0]) if len(values) == 1 and values[0] is not None else 0.0
+            if old == 0.0 or not np.isfinite(old):
+                self._untracked_params[source.name] = _UNKNOWN_LABELS
+                return
+            track_acc.setdefault(source.name, []).append(
+                dict(
+                    rows=rows.copy(),
+                    cols=cols.copy(),
+                    dim_keys=None,
+                    factor=coefs / old if direction == 1 else coefs * old,
+                    direction=np.full(coefs.size, direction, dtype=np.int8),
+                    dim_signature=tuple(getattr(source, "param_dims", source.dims)),
+                )
+            )
+
         next_row = 0
         if _sp_on:
             _sp_emit(
@@ -10678,15 +10740,19 @@ class WarmProblem:
                     term_dims = tuple(term.dims)
                     for pobj, pdir in tracked_sources:
                         pname = pobj.name
+                        if isinstance(pobj, _SummedSource):
+                            track_common_value(pobj, pdir, abs_rows, cids, coefs)
+                            continue
                         pdims = pobj.dims
                         missing_d = [d for d in pdims if d not in term_dims]
                         if missing_d:
+                            track_common_value(pobj, pdir, abs_rows, cids, coefs)
                             continue
                         if pdims:
                             if isinstance(pobj, _LaggedSource):
                                 keys_df = pobj.keys_of(j)
                                 if keys_df is None:
-                                    self._unknown_lag_params.add(pname)
+                                    track_common_value(pobj, pdir, abs_rows, cids, coefs)
                                     continue
                             else:
                                 keys_df = j.select(*pdims)
@@ -10736,11 +10802,20 @@ class WarmProblem:
                                 )
                             )
                 else:
-                    # Scalar (collapsed) tracked terms are emitted into
-                    # the matrix but ``update_param`` can't key off them
-                    # (no dim columns); mirror the pre-B3 behaviour and
-                    # skip _param_cells registration.
-                    continue
+                    # A term without dims stands in every row of the family.
+                    j = _collect_streaming(term.lazy.select("col_id", "coef"))
+                    if j.height == 0:
+                        continue
+                    cids = np.tile(j["col_id"].to_numpy().astype(np.int64), row_count)
+                    coefs = np.tile(j["coef"].to_numpy().astype(np.float64), row_count)
+                    abs_rows = base_row + np.repeat(np.arange(row_count, dtype=np.int64), j.height)
+                    _fam_tracked_rows += int(coefs.size)
+                    if _rf is not None:
+                        coefs = coefs * _rf[abs_rows]
+                    if _cf is not None:
+                        coefs = coefs * _cf[cids]
+                    for pobj, pdir in tracked_sources:
+                        track_common_value(pobj, pdir, abs_rows, cids, coefs)
 
             # Per-family checkpoint — only fires for families that
             # actually accumulated tracked rows.  Keeps stderr volume
@@ -10775,12 +10850,14 @@ class WarmProblem:
             sig = chunks[0]["dim_signature"]
             same_sig = all(c["dim_signature"] == sig for c in chunks)
             if not same_sig:
+                self._untracked_params[pname] = "several Params have this name, with other dims"
                 continue
             rows = np.concatenate([c["rows"] for c in chunks])
             cols = np.concatenate([c["cols"] for c in chunks])
             factor = np.concatenate([c["factor"] for c in chunks])
             direction = np.concatenate([c["direction"] for c in chunks])
-            if sig:
+            labels_unknown = bool(sig) and any(c["dim_keys"] is None for c in chunks)
+            if sig and not labels_unknown:
                 keys = [c["dim_keys"] for c in chunks]
                 if any(k.schema != keys[0].schema for k in keys):
                     # String in one term, Enum in another: take the Param's own types.
@@ -10795,6 +10872,7 @@ class WarmProblem:
                 direction=direction,
                 dim_signature=sig,
                 dim_keys=dim_keys,
+                labels_unknown=labels_unknown,
             )
 
         if _sp_on:
@@ -11036,11 +11114,13 @@ class WarmProblem:
         # WarmProblem never calls ``_release_python_lp_inputs`` (the
         # save_memory cold path), so without this the recipe ratchets dense
         # Params up across rolls until OOM.
-        for t in p._obj_terms:
+        # A ``_SummedSource`` holds a summed-out Param in the same way.
+        terms = [*p._obj_terms, *(t for _n, proto, _o in p._cstrs for t in proto.expr.terms)]
+        for t in terms:
             t.sum_block_meta = None
-        for _name, _proto, _over in p._cstrs:
-            for t in _proto.expr.terms:
-                t.sum_block_meta = None
+            for source, _direction in t.param_sources or ():
+                if isinstance(source, _SummedSource):
+                    source.release()
 
         if _sp_on:
             _sp_emit("initial_build_exit", n_cols=int(n_cols), n_rows=int(n_rows))

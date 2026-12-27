@@ -286,7 +286,7 @@ def test_a_filter_does_not_retype_the_column(params):
     over = _t_enum(_df("ndt", NDT), "z")
     pb.add_cstr("c", over=over, sense="<=", lhs_terms={"e": term}, rhs_terms={"r": 1.0})
     want = {("n1/d1/t1", "n1/d1"): 0.5, ("n1/d2/t1", "n1/d2"): 0.5}
-    assert _named(_canonical(pb)) == pytest.approx(want)
+    assert _named(canonical(pb)) == pytest.approx(want)
 
 
 def test_a_later_param_widens_the_type_for_a_filter():
@@ -295,7 +295,7 @@ def test_a_later_param_widens_the_type_for_a_filter():
     first = _p("t", {("t1",): 3.0, ("t2",): 7.0})
     first = Param(("t",), _t_enum(first.frame))
     last = Param(("t",), _t_enum(T.frame, "x", "y"))
-    got = _canonical(
+    got = canonical(
         _problem(lambda v: Where(Where(v * A, _t_enum(N1_T, "x")) * first * last, _t_enum(T1, "y")))
     )
     assert _named(got) == pytest.approx({(f"n1/{d}/t1", f"n1/{d}"): 4.5 for d in ("d1", "d2")})
@@ -411,7 +411,7 @@ def test_random_enums_that_do_not_nest(monkeypatch):
                 term = oracle.build(prog, oracle.add_vars(pb, data), rng, apart=True)
                 rows = oracle._frame(oracle.DIMS, over, rng, ordered=True, apart=True)
                 pb.add_cstr("c", over=rows, sense="<=", lhs_terms={"e": term}, rhs_terms={"r": 1.0})
-                got = {k: v for k, v in _canonical(pb).items() if abs(v) > 1e-9}
+                got = {k: v for k, v in canonical(pb).items() if abs(v) > 1e-9}
             except ValueError as exc:
                 assert "cannot align Enum" in str(exc)
                 cells.append(None)
