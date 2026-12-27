@@ -8033,6 +8033,9 @@ class Solution:
         self.col_names = col_names
         self.row_names = row_names
         self._vars = vars
+        # Set by :meth:`release_frames`: the column ids of the integer
+        # variables, which :meth:`solve_diagnostics` still needs.
+        self._released_integer_ids: np.ndarray | None = None
         # Constraint family → (first row, ``over`` frame), from the
         # ``[(name, over)]`` of :meth:`Problem.cstr_index`; ``None`` when the
         # caller gave none.  Read by :meth:`dual`.
@@ -8223,10 +8226,8 @@ class Solution:
         # HiGHS' LP); columns no family owns (e.g. appended recourse
         # columns) are continuous.
         continuous = np.ones(n_cols, dtype=bool)
-        for v in self._vars.values():
-            if getattr(v, "integer", False):
-                ids = v.frame["col_id"].to_numpy()
-                continuous[ids[ids < n_cols]] = False
+        ids = self._integer_col_ids()
+        continuous[ids[ids < n_cols]] = False
         tol_p = _highs_float_option(h, "primal_feasibility_tolerance", 1e-7)
         tol_d = _highs_float_option(h, "dual_feasibility_tolerance", 1e-7)
         kkt_tol = _highs_float_option(h, "kkt_tolerance", _HIGHS_DEFAULT_KKT_TOLERANCE)
@@ -8252,8 +8253,46 @@ class Solution:
             sense=sense,
         )
 
+    def _integer_col_ids(self) -> np.ndarray:
+        """Column ids of the integer variables."""
+        if self._released_integer_ids is not None:
+            return self._released_integer_ids
+        ids = [
+            v.frame["col_id"].to_numpy()
+            for v in self._vars.values()
+            if getattr(v, "integer", False)
+        ]
+        return np.concatenate(ids) if ids else np.empty(0, dtype=np.int64)
+
+    def release_frames(self) -> None:
+        """Drop the index frames this Solution holds, to free memory when it
+        is kept only for its numbers: the frames of the variables and the
+        ``over`` frames of the constraints.
+
+        Afterwards :meth:`value`, :meth:`value_wide`, :meth:`reduced_cost`
+        and :meth:`dual` raise :class:`RuntimeError`.  Everything else stays:
+        ``obj``, ``col_value``, ``col_dual``, ``row_dual``, the names,
+        ``highs``, :meth:`constraint_dual`, :meth:`solve_diagnostics`.
+        Only this Solution's references go: the Problem or
+        :class:`WarmProblem` it came from, and other Solutions of it, are
+        unaffected (and keep the frames alive while they exist).  Calling it
+        again does nothing.
+        """
+        self._released_integer_ids = self._integer_col_ids()
+        # New objects, not ``clear()``: the caller may hold the same dict.
+        self._vars = {}
+        self._cstr_rows = None
+
+    def _require_frames(self, method: str) -> None:
+        if self._released_integer_ids is not None:
+            raise RuntimeError(
+                f"Solution.{method}: the index frames of this Solution were dropped by "
+                "release_frames(); read the frames you need before that call"
+            )
+
     def value(self, var_name: str) -> pl.DataFrame:
         """Long-form per-variable solution: ``(*dims, value)``."""
+        self._require_frames("value")
         v = self._vars[var_name]
         ids = v.frame["col_id"].to_numpy()
         vals = self.col_value[ids]
@@ -8281,6 +8320,7 @@ class Solution:
         If ``solve_name`` is given, prepend a constant ``solve`` column
         for fuller flextool-output compatibility.
         """
+        self._require_frames("value_wide")
         v = self._vars[var_name]
         long = self.value(var_name)
         for td in time_dims:
@@ -8329,6 +8369,7 @@ class Solution:
         :class:`ValueError` when ``over`` has a column named ``dual`` or
         :attr:`row_dual` is too short for the family's rows.
         """
+        self._require_frames("dual")
         if self._cstr_rows is None:
             raise RuntimeError(
                 "Solution.dual: this Solution was built without constraints=; "
@@ -8360,6 +8401,7 @@ class Solution:
         :class:`ValueError` when a dim is named ``reduced_cost`` or
         :attr:`col_dual` is too short for the variable's columns.
         """
+        self._require_frames("reduced_cost")
         v = self._vars[var_name]
         ids = v.frame["col_id"].to_numpy()
         col_dual = self.col_dual

@@ -70,6 +70,11 @@ sol.reduced_cost("v")      # polars frame: (*dims, reduced_cost)
 sol.highs                # the live highspy.Highs instance — for advanced use
 ```
 
+A `Solution` you keep only for its numbers can drop the index frames of
+the variables and constraints with `sol.release_frames()`. `obj`,
+`col_value`, `row_dual` and `highs` stay; `value`, `reduced_cost` and
+`dual` raise a `RuntimeError` afterwards.
+
 Numerics: HiGHS's optimality status is reported on `sol.optimal`.
 For non-optimal terminations, inspect `sol.highs.getModelStatus()`
 directly.

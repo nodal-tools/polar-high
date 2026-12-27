@@ -380,7 +380,10 @@ def test_user_scaled_counters_not_recorded_for_an_optimal_user_scaled_solve() ->
     assert diag.user_scaled_max_dual_infeasibility is None
 
 
-def test_mip_user_scaled_rebuild_takes_integrality_from_the_variables(monkeypatch) -> None:
+@pytest.mark.parametrize("frames_released", [False, True])
+def test_mip_user_scaled_rebuild_takes_integrality_from_the_variables(
+    monkeypatch, frames_released
+) -> None:
     """A MIP stopped at its first incumbent (kSolutionLimit) with
     ``user_bound_scale = -2`` rebuilds the user-scaled counters.  The
     continuous mask comes from the variable families: the 400 knapsack
@@ -407,6 +410,8 @@ def test_mip_user_scaled_rebuild_takes_integrality_from_the_variables(monkeypatc
 
     monkeypatch.setattr(fp.engine, "user_scaled_kkt_failures", spy)
     monkeypatch.setattr(type(sol.highs), "getLp", no_copy)
+    if frames_released:
+        sol.release_frames()
     diag = sol.solve_diagnostics()
     assert diag.user_scaled_num_primal_infeasibilities is not None
     expected = np.zeros(401, dtype=bool)

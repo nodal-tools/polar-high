@@ -13,6 +13,9 @@ supply, so the dual of ``total`` is 2, of ``bal`` 0 (slack) and 3 - 2 = 1, of ``
 z 1 - 2 = -1 and 5 - 2 = 3, x 0.  Check: 15*2 + 5*1 + 3*(-1) = 32.
 """
 
+import gc
+import weakref
+
 import highspy
 import numpy as np
 import polars as pl
@@ -254,3 +257,63 @@ def test_readers_of_a_scalar_variable(warm: bool) -> None:
     _check(sol.value_wide("y", time_dims=()), None, "value", [2.5])
     _check(sol.reduced_cost("y"), None, "reduced_cost", [0.0])
     _check(sol.dual("need"), None, "dual", [2.0])
+
+
+def _check_released(sol: ph.Solution) -> None:
+    for read in (sol.value, sol.value_wide, sol.reduced_cost):
+        for name in ("z", "nope"):
+            with pytest.raises(RuntimeError, match="release_frames"):
+                read(name)
+    for name in ("bal", "nope"):
+        with pytest.raises(RuntimeError, match="release_frames"):
+            sol.dual(name)
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+def test_release_frames_keeps_the_numbers(warm: bool) -> None:
+    sol = ph.WarmProblem(_problem()).solve() if warm else _problem().solve(keep_solver=True)
+    before = [sol.col_value.copy(), sol.col_dual.copy(), sol.row_dual.copy()]
+    names = list(sol.col_names), list(sol.row_names)
+    sol.release_frames()
+    sol.release_frames()  # a second call does nothing
+    _check_released(sol)
+    assert sol.optimal and sol.obj == pytest.approx(32.0, abs=1e-9)
+    for now, then in zip([sol.col_value, sol.col_dual, sol.row_dual], before, strict=True):
+        assert np.array_equal(now, then)
+    assert (sol.col_names, sol.row_names) == names
+    assert sol.constraint_dual("bal")["dual"].to_list() == pytest.approx([0.0, 1.0], abs=1e-9)
+    assert sol.solve_diagnostics().primal_feasible
+    assert sol.get_named_basis().col_status.keys() == set(sol.col_names)
+
+
+def test_release_frames_frees_the_frames() -> None:
+    p = ph.Problem()
+    p.set_solver_options(QUIET)
+    x = p.add_var("x", dims=("i",), index=pl.DataFrame({"i": [1, 2]}))
+    over = pl.DataFrame({"i": [1, 2]})
+    p.add_cstr("c", over=over, sense=">=", lhs_terms={"x": x}, rhs_terms={"r": 1.0})
+    p.set_objective(ph.Sum(x))
+    sol = p.solve(keep_solver=True, highs_names="auto")
+    frames = [weakref.ref(x.frame), weakref.ref(over)]
+    del p, x, over
+    gc.collect()
+    assert all(f() is not None for f in frames)
+    sol.release_frames()
+    gc.collect()
+    assert all(f() is None for f in frames)
+
+
+def test_release_frames_leaves_the_warm_problem_and_other_solutions_alone() -> None:
+    p = _problem()
+    wp = ph.WarmProblem(p)
+    first, second = wp.solve(), wp.solve()
+    first.release_frames()
+    _check_released(first)
+    _check_all(second)
+    _check_all(wp.solve())
+    wp.update_rhs("bal", 5.5)  # z1 = 3, x2 = 5.5, x1 = 6.5: 3 + 13 + 16.5 = 32.5, the same duals
+    third = wp.solve()
+    assert third.obj == pytest.approx(32.5, abs=1e-9)
+    assert third.value("x")["value"].to_list() == pytest.approx([6.5, 5.5], abs=1e-9)
+    assert third.reduced_cost("z")["reduced_cost"].to_list() == pytest.approx([-1.0, 3.0])
+    assert [name for name, _over in p.cstr_index()] == ["total", "none", "bal", "cap"]

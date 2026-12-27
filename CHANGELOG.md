@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`Problem.cstr_index()`** and **`Solution(constraints=)`**: the constraint
   families in row order, for a `Solution` built from an out-of-process
   solve; take the index before `write_mps(release=True)`.
+- **`Solution.release_frames()`**: drops the index frames of the variables
+  and constraints that a kept `Solution` holds, to free memory.  The
+  numbers (`obj`, `col_value`, `col_dual`, `row_dual`, ...) stay; `value`,
+  `value_wide`, `reduced_cost` and `dual` then raise a `RuntimeError` that
+  says so.
 
 ### Fixed
 
