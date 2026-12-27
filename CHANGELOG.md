@@ -53,10 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shares no column with the expression (a lost filter or a
   `ColumnNotFoundError`), and counted a term once for every repeated row of
   a frame that only filters.  It gives the rows of the default path now.
-- **`Where(Where(expr, frame), filter)` with Enum columns whose categories do
-  not nest** (neither has all categories of the other) stops with the
-  `ValueError` that names the column.  The filter was ignored for such a dim
-  before when the term had two or more Params.
+- **`Where` with Enum columns whose categories do not nest** (neither has all
+  categories of the other) stops with the `ValueError` that names the column:
+  the frame that adds a dim against a later filter on it, and a frame against
+  the constraint.  In a term with two or more Params such a frame was ignored
+  before, so the model was built without it.  Enums that each nest in the
+  term's own column are fine, also when they do not nest in each other.
 - The coefficient ranges that autoscaling reads had the same faults, and
   counted a term in too many rows when a Param added a dim to it.
 
