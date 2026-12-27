@@ -1503,6 +1503,53 @@ def _verify_dense_sorted(
         )
 
 
+def _same_labels(left: pl.DataFrame, right: pl.DataFrame, dims: list[str]) -> bool:
+    """Whether two frames have the same labels on ``dims`` row by row, so that a value column of one can be
+    used in the row order of the other.  A null equals nothing, as in a join.  One comparison per column."""
+    if left.height != right.height:
+        return False
+    left, right = _align_enum_join_keys(left, right, dims)
+    return all((left[d] == right[d]).fill_null(False).all() for d in dims)
+
+
+def _dense_blocks(
+    grid: pl.DataFrame, lead_dims: list[str], dense_dims: list[str]
+) -> tuple[int, pl.DataFrame] | None:
+    """``(number of blocks, the dense labels of one block)`` when the sorted ``grid`` is a full product of
+    its leading keys and its dense labels, else ``None``.
+
+    The row counts alone do not tell: ``(a,1) (a,1) (b,1) (b,2)`` has 2 x 2 rows too.  A sorted grid is
+    a full product when a block has distinct dense labels and every block repeats them: a leading key with
+    more rows than a block would hold two equal labels a block apart, hence equal ones in between.  This
+    counts distinct dense labels in one block only, not in the grid."""
+    n_lead = grid.select(lead_dims).n_unique() if lead_dims else 1
+    n_dense, rest = divmod(grid.height, n_lead)
+    if rest:
+        return None
+    labels = grid.select(dense_dims)
+    if labels[:n_dense].n_unique() != n_dense or (
+        n_lead > 1 and not _same_labels(labels[:-n_dense], labels[n_dense:], dense_dims)
+    ):
+        return None
+    return n_lead, labels[:n_dense]
+
+
+def _dense_values(
+    param_frame: pl.DataFrame, labels: pl.DataFrame, dense_dims: list[str]
+) -> np.ndarray | None:
+    """The values of a Param on exactly the dense axes, one per row of ``labels`` (the dense labels of a
+    block, from :func:`_dense_blocks`), or ``None`` when the Param does not have just these labels: the
+    caller then leaves the term to the joined path, which drops what has no partner.  The Param is sorted
+    only when its rows are not in the order of ``labels`` already."""
+    if param_frame.height != labels.height:
+        return None
+    if not _same_labels(param_frame, labels, dense_dims):
+        param_frame = _align_enum_join_keys(param_frame, labels, dense_dims)[0].sort(dense_dims)
+        if not _same_labels(param_frame, labels, dense_dims):
+            return None
+    return param_frame["value"].to_numpy().astype(np.float64, copy=False)
+
+
 def _block_coo_classify(
     term: _Term,
     axis_cols: list[str],
@@ -1858,7 +1905,7 @@ def _build_block_coo_plan(
     dense_spec: dict,
     keep_dims: tuple[str, ...] | None = None,
     *,
-    dense_param_vectors: dict[int, np.ndarray] | None = None,
+    dense_param_frames: dict[int, pl.DataFrame] | None = None,
 ) -> pl.DataFrame:
     """Evaluate a non-Sum ``Var × Param-chain`` LHS term via *positional*
     per-block numpy slice-multiply on the already-sorted Var grid, with NO
@@ -1921,17 +1968,12 @@ def _build_block_coo_plan(
     join); we verify that and fall back to the joined builder otherwise.
     Default ``None`` ⇒ the unchanged ``(_rid, col_id, coef)`` shape.
 
-    ``dense_param_vectors`` (perf hoist for the bounded coefficient walk) is
-    an optional ``{id(atomic): sorted-dense-value-array}`` cache for the
-    dense-only Param case: a dense-only Param's value vector (sorted by
-    ``dense_dims``) is BATCH-INVARIANT (the same vector is tiled onto every
-    leading block of every batch), so the walk collects it ONCE per term and
-    threads it here, letting each batch tile from the cached numpy buffer
-    instead of re-running ``atomic.lazy.collect().sort(dense_dims)``.  When a
-    Param is absent from the cache (or the cache is ``None``) the builder
-    collects it inline exactly as before — the cache is a pure speed hoist,
-    bit-identical (same sorted vector either way).  Default ``None`` ⇒ the
-    unchanged per-call collect (canonical-matrix callers).
+    ``dense_param_frames`` (perf hoist for the bounded coefficient walk) is
+    an optional ``{id(atomic): collected Param frame}`` cache for the
+    dense-only Params: such a Param is the same for every batch, so the walk
+    collects it ONCE per term instead of once per batch.  Its labels are
+    compared with the batch's (:func:`_dense_values`).  A Param that is not
+    in the cache is collected here.
     """
     var_dims = list(var_source.dims)
     var_on = [d for d in var_dims if d in axis_cols]
@@ -1985,12 +2027,13 @@ def _build_block_coo_plan(
     if where_frames is not None:
         return _build_block_coo_plan_joined(*_fallback_args)
 
-    n_dense = seed.select(dense_dims).n_unique()
-    n_lead = seed.select(non_dense_dims).n_unique() if non_dense_dims else 1
-    if n != n_lead * n_dense:
+    blocks = _dense_blocks(seed, non_dense_dims, dense_dims)
+    if blocks is None:
         # Sparse or ragged seed — blocks are not the full dense set in
         # identical order ⇒ positional slicing would mis-align.
         return _build_block_coo_plan_joined(*_fallback_args)
+    n_lead, dense_labels = blocks
+    n_dense = dense_labels.height
 
     # --- Step 3: positional path.  Block size = n_dense; there are n_lead
     # blocks laid end-to-end on the pre-sorted seed.  Build coef in numpy,
@@ -2046,22 +2089,15 @@ def _build_block_coo_plan(
                 coef = coef / repeated
 
         elif has_dense and not has_lead and shared == dense_dims:
-            # --- Case dense-only: one dense vector shared by every block.
-            # Sort the (small) Param by dense_dims, read its value array
-            # (must be length n_dense — else it's sparse on the dense axis
-            # ⇒ fall back), tile across all blocks, multiply.  The sorted
-            # dense vector is batch-invariant, so the bounded walk may supply
-            # it pre-collected via ``dense_param_vectors`` (keyed by id) — use
-            # the cached buffer when present, else collect+sort inline.
-            dense_vals = (
-                dense_param_vectors.get(id(atomic)) if dense_param_vectors is not None else None
-            )
+            # --- Case dense-only: one dense vector shared by every block,
+            # taken only when the Param has the labels of the block (else
+            # fall back), then tiled across all blocks.  The bounded walk
+            # supplies the collected Param via ``dense_param_frames``.
+            atomic_df = (dense_param_frames or {}).get(id(atomic))
+            if atomic_df is None:
+                atomic_df = collect_in_join_order(atomic.lazy)
+            dense_vals = _dense_values(atomic_df, dense_labels, dense_dims)
             if dense_vals is None:
-                atomic_df = collect_in_join_order(atomic.lazy).sort(dense_dims)
-                if atomic_df.height != n_dense:
-                    return _build_block_coo_plan_joined(*_fallback_args)
-                dense_vals = atomic_df["value"].to_numpy().astype(np.float64, copy=False)
-            elif dense_vals.size != n_dense:
                 return _build_block_coo_plan_joined(*_fallback_args)
             tiled = np.tile(dense_vals, n_lead)
             if direction >= 0:
@@ -2279,7 +2315,7 @@ def _build_sum_block_coo_relabel(
     dense_spec: dict,
     keep_dims: tuple[str, ...] | None = None,
     *,
-    dense_param_vectors: dict[int, np.ndarray] | None = None,
+    dense_param_frames: dict[int, pl.DataFrame] | None = None,
 ) -> pl.DataFrame:
     """Relabel fast-path for a ``Sum``-wrapped ``Var × Param-chain`` term
     when ``reduce_dims ⊆ var.dims`` (Phase C-3b).
@@ -2362,10 +2398,11 @@ def _build_sum_block_coo_relabel(
     # fallback sentinel rather than recursing into a joined backstop.)
     if meta.where_frames is not None:
         raise _SumBlockCooFallback("relabel: deferred filter present")
-    n_dense = seed.select(dense_dims).n_unique()
-    n_lead = seed.select(non_dense_dims).n_unique() if non_dense_dims else 1
-    if n != n_lead * n_dense:
+    blocks = _dense_blocks(seed, non_dense_dims, dense_dims)
+    if blocks is None:
         raise _SumBlockCooFallback("relabel: sparse/ragged Var seed")
+    n_lead, dense_labels = blocks
+    n_dense = dense_labels.height
 
     # --- Step 3: positional coef chain (mirror of _build_block_coo_plan).
     coef = np.full(n, coef_scalar, dtype=np.float64)
@@ -2412,19 +2449,13 @@ def _build_sum_block_coo_relabel(
                 coef = coef / repeated
 
         elif has_dense and not has_lead and shared == dense_dims:
-            # Dense-only: one dense vector shared by every block.  The sorted
-            # dense vector is batch-invariant, so the bounded walk may supply
-            # it pre-collected via ``dense_param_vectors`` (keyed by id) — use
-            # the cached buffer when present, else collect+sort inline.
-            dense_vals = (
-                dense_param_vectors.get(id(atomic)) if dense_param_vectors is not None else None
-            )
+            # Dense-only: one dense vector shared by every block, taken only
+            # when the Param has the labels of the block.
+            atomic_df = (dense_param_frames or {}).get(id(atomic))
+            if atomic_df is None:
+                atomic_df = collect_in_join_order(atomic.lazy)
+            dense_vals = _dense_values(atomic_df, dense_labels, dense_dims)
             if dense_vals is None:
-                atomic_df = collect_in_join_order(atomic.lazy).sort(dense_dims)
-                if atomic_df.height != n_dense:
-                    raise _SumBlockCooFallback("relabel: dense-only sparse")
-                dense_vals = atomic_df["value"].to_numpy().astype(np.float64, copy=False)
-            elif dense_vals.size != n_dense:
                 raise _SumBlockCooFallback("relabel: dense-only sparse")
             tiled = np.tile(dense_vals, n_lead)
             if direction >= 0:
@@ -2490,7 +2521,7 @@ def _build_sum_block_coo_plan(
     dense_spec: dict,
     keep_dims: tuple[str, ...] | None = None,
     *,
-    dense_param_vectors: dict[int, np.ndarray] | None = None,
+    dense_param_frames: dict[int, pl.DataFrame] | None = None,
 ) -> pl.DataFrame:
     """Evaluate a ``Sum``-wrapped ``Var × Param-chain`` LHS term (Phase
     C-3a) by rebuilding the unreduced product from the
@@ -2570,7 +2601,7 @@ def _build_sum_block_coo_plan(
             on,
             dense_spec,
             keep_dims,
-            dense_param_vectors=dense_param_vectors,
+            dense_param_frames=dense_param_frames,
         )
     if os.environ.get("POLAR_HIGH_BLOCK_COO_PROFILE") == "1":
         sys.stderr.write("[block_coo profile]\tkind=sum\tpath=combining\n")
@@ -8566,7 +8597,6 @@ class WarmProblem:
         self._var_cols: dict[str, np.ndarray] = {}
         # caches populated lazily on first update_obj_coef
         self._var_cols_i32: dict[str, np.ndarray] = {}
-        self._obj_coef_cache: dict = {}
         # Param-tracked auto-update bookkeeping.
         # ``_mutable_params`` is the set of Param names declared mutable
         # via :meth:`declare_mutable` BEFORE the first solve().  Tracking
@@ -8834,20 +8864,9 @@ class WarmProblem:
                 # row-identical to the var frame's dim columns (in the
                 # var's order), so we can grab values directly.
                 pf = new_param.frame
-                cache_key = ("_obj_inplace", var_name, new_param.dims)
-                inplace = self._obj_coef_cache.get(cache_key)
-                if inplace is None:
-                    if (
-                        pf.height == col_frame.height
-                        and len(on) == len(v.dims)
-                        and set(on) == set(v.dims)
-                    ):
-                        a = pf.select(*v.dims).to_numpy()
-                        b = col_frame.select(*v.dims).to_numpy()
-                        inplace = bool(a.shape == b.shape and (a == b).all())
-                    else:
-                        inplace = False
-                    self._obj_coef_cache[cache_key] = inplace
+                # Compared on every call: the labels of this Param say nothing
+                # about those of the next one.
+                inplace = set(on) == set(v.dims) and _same_labels(pf, col_frame, on)
                 if inplace:
                     cost = pf["value"].to_numpy().astype(np.float64, copy=False)
                 else:
@@ -9983,10 +10002,8 @@ class WarmProblem:
         """Compute a length-row_count RHS vector aligned to the constraint's
         original ``over`` axis order.
 
-        ``meta`` is the WarmProblem._cstr_meta entry; we read ``over``,
-        ``row_count`` and (lazily) cache a per-Param-dim-set lookup index
-        so subsequent calls with the same dim signature avoid the polars
-        join.
+        ``meta`` is the WarmProblem._cstr_meta entry; we read ``over`` and
+        ``row_count``.
         """
         over: pl.DataFrame | None = meta["over"]
         row_count: int = meta["row_count"]
@@ -10017,26 +10034,10 @@ class WarmProblem:
             # values.  Detect that and skip the join entirely.
             on = list(new_param.dims)
             param_frame = new_param.frame
-            if (
-                param_frame.height == row_count
-                and len(on) == len(over.columns)
-                and set(on) == set(over.columns)
-            ):
-                # Cheap structural check: are the dim columns row-equal?
-                # We hash the comparison once per (cstr, param_dims) and
-                # cache the result.
-                cache_key = ("_rhs_inplace_id", new_param.dims, id(over))
-                inplace = meta.get(cache_key)
-                if inplace is None:
-                    # Reorder param frame to over column order, then check
-                    # row-by-row equality.  np.array_equal on numpy views
-                    # is the fast path.
-                    pf = param_frame.select(*over.columns).to_numpy()
-                    of = over.select(*over.columns).to_numpy()
-                    inplace = bool(pf.shape == of.shape and (pf == of).all())
-                    meta[cache_key] = inplace
-                if inplace:
-                    return param_frame["value"].to_numpy().astype(np.float64, copy=False)
+            # Compared on every call: the labels of this Param say nothing
+            # about those of the next one.
+            if set(on) == set(over.columns) and _same_labels(param_frame, over, on):
+                return param_frame["value"].to_numpy().astype(np.float64, copy=False)
             # Fallback — join on dims; left-join preserves over-frame
             # order so the resulting "value" column is row-aligned.
             over_a, pf_a = _align_enum_join_keys(over, param_frame, on)

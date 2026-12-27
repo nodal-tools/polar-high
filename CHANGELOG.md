@@ -28,6 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A wrong LP without an error: `Sum(expr, over="n")` in a constraint that
   has the dim `n` itself**, with `dense_axes` declared: the columns of every
   `n` that the constraint has no row for were missing.  Since 2.4.0.
+- **A wrong LP without an error: a Param on exactly the `dense_axes`** was
+  matched to the Var by the number of its rows; the labels were not compared.
+  A Param with as many steps as the Var has in the constraint, but other
+  steps, put its values on the wrong steps.  They are now matched by label:
+  a step without a partner has no coefficient, as without `dense_axes`.
+  A Var frame that repeats a key could be misread in the same way.  The
+  ranges that autoscaling reads had the same fault.  Since 2.4.0.
+- **`WarmProblem.update_rhs` and `update_obj_coef` could put values on the
+  wrong rows or columns without an error.**  When the first Param given to
+  a constraint or variable had its rows in the order of the model, every
+  later one was taken to have the same labels in the same order.  A later
+  Param with reordered or shifted labels (a rolled time axis) was written
+  by position.  The labels are now compared in every call.
 - **`POLAR_HIGH_DISABLE_WHERE_PUSHDOWN=1`** did not join a `Where` frame that
   shares no column with the expression (a lost filter or a
   `ColumnNotFoundError`).
