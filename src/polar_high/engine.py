@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -1039,6 +1039,25 @@ def _composite_key_sources(
     return sources
 
 
+def _semi_join_labels(
+    lazy: pl.LazyFrame, other: pl.LazyFrame, on: list[str], schema: pl.Schema | None = None
+) -> pl.LazyFrame:
+    """``lazy`` without the rows whose labels on ``on`` are not in ``other``: a bound that saves work, for
+    rows that a later join drops anyway.
+
+    The keys are cast to the types of ``lazy`` (a label its type does not have becomes null and matches
+    nothing), never the other way.  So the bound cannot fail where the join itself does not, for example
+    on Enums that nest in the type the join gives them but not in each other, and it leaves the types that
+    the later joins meet as they were."""
+    schema = lazy.collect_schema() if schema is None else schema
+    keys = other.select(on).unique()
+    key_schema = keys.collect_schema()
+    casts = [pl.col(c).cast(schema[c], strict=False) for c in on if key_schema[c] != schema[c]]
+    if casts:
+        keys = keys.with_columns(*casts)
+    return lazy.join(keys, on=on, how="semi", maintain_order="left")
+
+
 def _prune_composite_lazy(
     node: tuple, key_sources: list[pl.LazyFrame], key_cols: list[str]
 ) -> pl.LazyFrame:
@@ -1072,15 +1091,7 @@ def _prune_composite_lazy(
                 continue
             if leaf_schema is None:
                 leaf_schema = a.collect_schema()
-            keys = src.select(k).unique()
-            casts = [
-                pl.col(c).cast(leaf_schema[c], strict=False)
-                for c in k
-                if src_schema[c] != leaf_schema[c]
-            ]
-            if casts:
-                keys = keys.with_columns(*casts)
-            out = out.join(keys, on=k, how="semi", maintain_order="left")
+            out = _semi_join_labels(out, src, k, leaf_schema)
         return out
     if kind in ("mul", "div"):
         left = _prune_composite_lazy(a, key_sources, key_cols)
@@ -1185,6 +1196,50 @@ def _apply_where_map_frames(
     return lazy, tuple(current_dims)
 
 
+def _check_filter_types(
+    lazy: pl.LazyFrame, dims: tuple[str, ...] | list[str], where_frames: Iterable[pl.LazyFrame]
+) -> None:
+    """Raise the ``ValueError`` of :func:`_align_enum_join_keys` for a filter whose Enum neither holds nor
+    is held by the Enum of the term's column."""
+    for wf in where_frames:
+        _align_enum_join_keys(lazy, wf, [d for d in wf.collect_schema().names() if d in dims])
+
+
+def _filter_in_chain(
+    acc: pl.LazyFrame, dims: list[str], where_frames: tuple[pl.LazyFrame, ...]
+) -> pl.LazyFrame:
+    """:func:`_apply_where_frames` in the middle of a rebuild.  A later Param can still give a column a
+    wider Enum, so a filter that does not align yet filters by label; the types are checked at the end of
+    the chain."""
+    for wf in where_frames:
+        try:
+            acc = _apply_where_frames(acc, dims, (wf,))
+        except ValueError:
+            acc = _semi_join_labels(acc, wf, [d for d in wf.collect_schema().names() if d in dims])
+    return acc
+
+
+def _filter_added_dims(
+    lazy: pl.LazyFrame,
+    dims: tuple[str, ...] | list[str],
+    where_frames: list[pl.LazyFrame],
+    check: bool = True,
+) -> pl.LazyFrame:
+    """Apply the pure filters that had to wait for a map frame to add their dim.
+
+    Such a filter leaves the label types alone: with the filter's type, a column could fail to align with
+    the next filter or with the constraint, although each of them nests in the type it had.  A filter that
+    does not nest with the column itself is an error, as in :func:`_apply_where_frames`; ``check=False``
+    leaves that to a later :func:`_check_filter_types`."""
+    if check:
+        _check_filter_types(lazy, dims, where_frames)
+    for wf in where_frames:
+        shared = [d for d in wf.collect_schema().names() if d in dims]
+        if shared:
+            lazy = _semi_join_labels(lazy, wf, shared)
+    return lazy
+
+
 def _apply_deferred_wheres(
     lazy: pl.LazyFrame,
     dims: tuple[str, ...] | list[str],
@@ -1205,7 +1260,7 @@ def _apply_deferred_wheres(
         (first if have.issuperset(wf.collect_schema().names()) else after).append(wf)
     lazy = _apply_where_frames(lazy, dims, tuple(first))
     lazy, out_dims = _apply_where_map_frames(lazy, dims, where_map_frames)
-    return _apply_where_frames(lazy, out_dims, tuple(after)), out_dims
+    return _filter_added_dims(lazy, out_dims, after), out_dims
 
 
 def _rebuild_map_frames(
@@ -1264,7 +1319,7 @@ def _join_map_frames(
     acc, dims = _apply_where_map_frames(acc, acc_dims, map_frames)
     added = set(dims) - set(acc_dims)
     late = [wf for wf in where_frames or () if added.intersection(wf.collect_schema().names())]
-    return _apply_where_frames(acc, dims, tuple(late)), list(dims)
+    return _filter_added_dims(acc, dims, late, check=False), list(dims)
 
 
 def _keep_labels_of(
@@ -1281,7 +1336,7 @@ def _keep_labels_of(
     for other, names in bounds:
         on = [d for d in dims if d in names]
         if on:
-            lazy = _aligned_join(lazy, other.select(on), on=on, how="semi")
+            lazy = _semi_join_labels(lazy, other, on)
     return lazy
 
 
@@ -1306,9 +1361,15 @@ def _widen_by_row_index(
     cols = shared + extras
     keys = _keep_labels_of(row_index_lf.select(cols).unique(), cols, map_frames)
     on = [c for c in cols if c in factor.dims]
-    keys = _aligned_join(keys, factor.lazy.select(on), on=on, how="semi")
+    keys = _semi_join_labels(keys, factor.lazy, on)
+    # The accumulator keeps its types, and an added dim gets the type of its frame, as if the frame had
+    # been joined straight on.
+    types = {c: t for c, t in acc.collect_schema().items() if c in shared}
+    for mf, added in map_frames:
+        types |= {c: t for c, t in mf.collect_schema().items() if c in added}
+    keys = keys.with_columns(pl.col(c).cast(types[c], strict=False) for c in cols)
     if shared:
-        return _aligned_join(acc, keys, on=shared, how="inner")
+        return acc.join(keys, on=shared, how="inner")
     return acc.join(keys, how="cross")
 
 
@@ -1374,15 +1435,15 @@ def _build_lhs_pruned_plan(
     if where_frames is not None:
         # Apply any where_frames whose shared cols overlap the Var's
         # dims up front — narrows the seed before row_index pre-prune.
-        var_lf = _apply_where_frames(var_lf, var_dims, where_frames)
-    if _map_semi:
-        var_lf = _apply_where_frames(var_lf, var_dims, _map_semi)
+        var_lf = _filter_in_chain(var_lf, var_dims, where_frames)
+    for mf in _map_semi:
+        shared = [d for d in mf.collect_schema().names() if d in var_dims]
+        if shared:
+            var_lf = _semi_join_labels(var_lf, mf, shared)
     if var_on:
         # Pre-prune the Var.frame against the row_index key set so the
         # very first step is bounded by the constraint's row count.
-        ri_keys = row_index_lf.select(var_on).unique()
-        var_lf_a, ri_keys_a = _align_enum_join_keys(var_lf, ri_keys, var_on)
-        var_lf = var_lf_a.join(ri_keys_a, on=var_on, how="semi")
+        var_lf = _semi_join_labels(var_lf, row_index_lf, var_on)
     acc = var_lf.with_columns(coef=pl.lit(float(coef_scalar), dtype=pl.Float64)).select(
         *var_dims, "col_id", "coef"
     )
@@ -1405,6 +1466,10 @@ def _build_lhs_pruned_plan(
                 # frames after it, then on all their columns.
                 atomic_lf = _keep_labels_of(atomic_lf, atomic.dims, frames, row_index_lf, axis_cols)
                 frames_after = frames
+                for mf, _ in frames:
+                    # The label types that joining the frames first would give.
+                    names = [d for d in mf.collect_schema().names() if d in acc_dims]
+                    acc, _ = _align_enum_join_keys(acc, mf, names)
             else:
                 acc = _widen_by_row_index(acc, acc_dims, row_index_lf, axis_cols, frames, atomic)
                 acc, acc_dims = _join_map_frames(acc, acc_dims, frames, where_frames)
@@ -1448,17 +1513,20 @@ def _build_lhs_pruned_plan(
             # After each atomic step, narrow the accumulator by any
             # where_frames that now overlap with new acc_dims — mirror of
             # the row_index pre-prune so the chain stays bounded.
-            acc = _apply_where_frames(acc, acc_dims, where_frames)
-        if _map_semi:
+            acc = _filter_in_chain(acc, acc_dims, where_frames)
+        for mf in _map_semi:
             # Same per-atomic semi-join narrowing for the map-effect
             # frames — their dim-extending inner-join lands AFTER the
             # chain (below) so the extras columns appear at the leaf.
-            acc = _apply_where_frames(acc, acc_dims, _map_semi)
+            shared = [d for d in mf.collect_schema().names() if d in acc_dims]
+            if shared:
+                acc = _semi_join_labels(acc, mf, shared)
     if pending:
         # Bake the map-effect inner-joins: produces the extras dim
         # columns and extends acc_dims with them, so the final attach's
         # ``on`` (which may now include extras) finds the columns.
         acc, acc_dims = _join_map_frames(acc, acc_dims, pending, where_frames)
+    _check_filter_types(acc, acc_dims, where_frames or ())
     # Final attach to row_index: same shape as the unpruned path.
     rl_a, acc_a = _align_enum_join_keys(row_index_lf, acc, on)
     return rl_a.join(acc_a, on=on, how="inner")

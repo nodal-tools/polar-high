@@ -128,8 +128,9 @@ def random_program(rng: random.Random, max_ops: int = 6, depth: int = 0) -> tupl
 # --------------------------------------------------------------------- #
 
 
-def _frame(dims, rows, rng=None, ordered=False):
-    """``rng`` picks the type of each label column; ``ordered`` keeps to types that sort like strings."""
+def _frame(dims, rows, rng=None, ordered=False, apart=False):
+    """``rng`` picks the type of each label column; ``ordered`` keeps to types that sort like strings,
+    ``apart`` adds Enums that do not hold each other's categories."""
     frame = pl.DataFrame(
         {d: [r[d] for r in rows] for d in dims}, schema=dict.fromkeys(dims, pl.String)
     )
@@ -140,43 +141,44 @@ def _frame(dims, rows, rng=None, ordered=False):
         labels = VALUES["t" if d == "tp" else d]
         types[d] = rng.choice(
             [pl.String, pl.Enum(labels), pl.Enum([*labels, "z"])]
+            + ([pl.Enum([*labels, "y"]), pl.Enum([*labels, "y", "z"])] if apart else [])
             + ([] if ordered else [pl.Enum(labels[::-1])])
         )
     return frame.cast(types)
 
 
-def build_param(p, rng=None) -> Param:
+def build_param(p, rng=None, apart=False) -> Param:
     if p[0] == "leaf":
         _, dims, rows = p
         if not dims:
             return Param.scalar(rows[0][1])
         value = pl.Series("value", [v for _, v in rows], dtype=pl.Float64)
-        return Param(dims, _frame(dims, [r for r, _ in rows], rng).with_columns(value))
-    a, b = build_param(p[1], rng), build_param(p[2], rng)
+        return Param(dims, _frame(dims, [r for r, _ in rows], rng, apart=apart).with_columns(value))
+    a, b = build_param(p[1], rng, apart=apart), build_param(p[2], rng, apart=apart)
     return {"mul": lambda: a * b, "div": lambda: a / b, "add": lambda: a + b}[p[0]]()
 
 
-def build(prog, variables, rng=None):
+def build(prog, variables, rng=None, apart=False):
     kind = prog[0]
     if kind == "var":
         return variables[prog[1]]
-    e = build(prog[1], variables, rng)
+    e = build(prog[1], variables, rng, apart=apart)
     if kind == "mul":
-        return e * build_param(prog[2], rng)
+        return e * build_param(prog[2], rng, apart=apart)
     if kind == "div":
-        return (e * 1.0) / build_param(prog[2], rng)
+        return (e * 1.0) / build_param(prog[2], rng, apart=apart)
     if kind == "scale":
         return e * prog[2]
     if kind == "neg":
         return -e
     if kind == "where":
-        return Where(e, _frame(prog[2], prog[3], rng))
+        return Where(e, _frame(prog[2], prog[3], rng, apart=apart))
     if kind == "lag":
-        return Lag(e, _frame((*prog[2], "tp"), prog[3], rng), "t", "tp")
+        return Lag(e, _frame((*prog[2], "tp"), prog[3], rng, apart=apart), "t", "tp")
     if kind == "sum":
-        where = None if prog[3] is None else _frame(*prog[3], rng)
+        where = None if prog[3] is None else _frame(*prog[3], rng, apart=apart)
         return Sum(e, over=prog[2], where=where)
-    other = build(prog[2], variables, rng)
+    other = build(prog[2], variables, rng, apart=apart)
     return e + other if kind == "add" else e - other
 
 

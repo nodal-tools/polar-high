@@ -311,6 +311,68 @@ def test_pushdown_stays_on(monkeypatch):
     assert "CROSS JOIN" not in plans[0]
 
 
+ABC, AB, BC = pl.Enum(["a", "b", "c"]), pl.Enum(["a", "b"]), pl.Enum(["b", "c"])
+
+
+@pytest.mark.parametrize("build", ["canonical", "streaming", "warm", "coef_walk"])
+@pytest.mark.parametrize("widen", [False, True], ids=["param_has_all", "param_has_one"])
+@pytest.mark.parametrize(
+    "over_type, frame_type, param_type",
+    [(AB, ABC, BC), (ABC, AB, BC), (AB, BC, ABC), (AB, AB, BC), (BC, pl.String, AB)],
+)
+def test_enums_that_nest_in_the_var_only(over_type, frame_type, param_type, widen, build):
+    """The Var's Enum holds a, b, c; the constraint, the frame and the Param know two of them.  Each nests
+    in the Var's type, not in each other: v(b) * 2 * 3 in the row (b, t1)."""
+    pb = Problem()
+    v = pb.add_var("v", ("n",), pl.DataFrame({"n": ["a", "b", "c"]}, schema={"n": ABC}), upper=1.0)
+    two = pl.DataFrame({"n": ["a", "b", "c"], "value": 2.0}, schema_overrides={"n": ABC})
+    frame = pl.DataFrame({"n": ["b"], "t": ["t1"], "g": ["g1"]}, schema_overrides={"n": frame_type})
+    # With g in the frame and not in the Param, the added labels come from the constraint's keys.
+    dims = ["n", "t", "g"] if widen else ["n", "t"]
+    three = pl.DataFrame(
+        {"n": ["b"], "t": ["t1"], "value": [3.0]}, schema_overrides={"n": param_type}
+    )
+    over = pl.DataFrame({"n": ["b"], "t": ["t1"], "g": ["g1"]}, schema_overrides={"n": over_type})
+    term = Where(v * Param(("n",), two), frame.select(dims)) * Param(("n", "t"), three)
+    pb.add_cstr(
+        "c", over=over.select(dims), sense="<=", lhs_terms={"e": term}, rhs_terms={"r": 1.0}
+    )
+    pb.set_objective(v, sense="max")
+    assert BUILDS[build](pb) == {(0, 1): 6.0}
+
+
+def _t_enum(rows, *more) -> pl.DataFrame:
+    """``rows`` with t as an Enum of t1, t2 and ``more``."""
+    return rows.with_columns(pl.col("t").cast(pl.Enum(["t1", "t2", *more])))
+
+
+@pytest.mark.parametrize("params", [1, 2])
+def test_a_filter_does_not_retype_the_column(params):
+    """The frame knows t1, t2; two filters and the constraint each have a label more, all of them another
+    one.  Every one nests with the frame's type: 0.5 in the rows t1 of n1."""
+    pb = Problem()
+    v = pb.add_var("v", ("n", "d"), _df("nd", ND), upper=1.0)
+    one = _p("d", {("d1",): 1.0, ("d2",): 1.0})
+    term = v * A if params == 1 else v * A * one
+    term = Where(Where(Where(term, _t_enum(N1_T)), _t_enum(T1, "x")), _t_enum(T1, "y"))
+    over = _t_enum(_df("ndt", NDT), "z")
+    pb.add_cstr("c", over=over, sense="<=", lhs_terms={"e": term}, rhs_terms={"r": 1.0})
+    want = {("n1/d1/t1", "n1/d1"): 0.5, ("n1/d2/t1", "n1/d2"): 0.5}
+    assert _named(_canonical(pb)) == pytest.approx(want)
+
+
+def test_a_later_param_widens_the_type_for_a_filter():
+    """The frame has the label x more, the filter y; the last Param has both, and with its type the filter
+    nests: 0.5 * 3 * 3."""
+    first = _p("t", {("t1",): 3.0, ("t2",): 7.0})
+    first = Param(("t",), _t_enum(first.frame))
+    last = Param(("t",), _t_enum(T.frame, "x", "y"))
+    got = _canonical(
+        _problem(lambda v: Where(Where(v * A, _t_enum(N1_T, "x")) * first * last, _t_enum(T1, "y")))
+    )
+    assert _named(got) == pytest.approx({(f"n1/{d}/t1", f"n1/{d}"): 4.5 for d in ("d1", "d2")})
+
+
 def _largest_join(monkeypatch, pb) -> tuple[dict, int]:
     """The cells of ``pb``, and the rows of the largest join result in the leaf rebuilds of ``pb``."""
     joined = []
@@ -401,3 +463,33 @@ def test_random_expressions(pushdown, dense):
         if got != pytest.approx(want, rel=1e-9):
             wrong.append((seed, prog))
     assert not wrong, f"{len(wrong)} expressions, the first: {wrong[0]}"
+
+
+def test_random_enums_that_do_not_nest(monkeypatch):
+    """100 expressions whose label types hold each other or not.  The rebuild from the leaves gives the
+    cells of the evaluator, or the error about the Enums where the plain joins give it too."""
+    right = 0
+    for seed in range(100):
+        cells = []
+        for plain in ("1", "0"):
+            monkeypatch.setenv("POLAR_HIGH_DISABLE_PRUNE_DOWN", plain)
+            rng = random.Random(seed)
+            data = oracle.Data(rng, sparse=True)
+            prog = oracle.random_program(rng)
+            over = oracle.random_rows(rng)
+            want = oracle.expected_cells(prog, data, over)
+            pb = Problem()
+            try:
+                term = oracle.build(prog, oracle.add_vars(pb, data), rng, apart=True)
+                rows = oracle._frame(oracle.DIMS, over, rng, ordered=True, apart=True)
+                pb.add_cstr("c", over=rows, sense="<=", lhs_terms={"e": term}, rhs_terms={"r": 1.0})
+                got = {k: v for k, v in _canonical(pb).items() if abs(v) > 1e-9}
+            except ValueError as exc:
+                assert "cannot align Enum" in str(exc)
+                cells.append(None)
+                continue
+            assert got == pytest.approx(want, rel=1e-9), (seed, prog)
+            cells.append(got)
+        assert cells[1] is not None or cells[0] is None, (seed, prog)
+        right += cells[1] is not None
+    assert right > 40
