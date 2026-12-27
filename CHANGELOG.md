@@ -31,7 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A wrong LP without an error: a Param on exactly the `dense_axes`** was
   matched to the Var by the number of its rows; the labels were not compared.
   A Param with as many steps as the Var has in the constraint, but other
-  steps, put its values on the wrong steps.  They are now matched by label:
+  steps, put its values on the wrong steps.  So did a Param with the same
+  steps when its labels sort differently (an Enum with `t9` before `t10`
+  against strings).  They are now matched by label:
   a step without a partner has no coefficient, as without `dense_axes`.
   A Var frame that repeats a key could be misread in the same way.  The
   ranges that autoscaling reads had the same fault.  Since 2.4.0.

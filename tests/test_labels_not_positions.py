@@ -112,14 +112,29 @@ def test_two_dense_axes(build):
     assert BUILDS[build](pb) == {(0, 0): 2.0, (2, 2): 5.0}
 
 
-def test_enum_against_string_labels():
-    """The Var's Enum is ordered t2, t1; the Param's strings sort t1, t2."""
+ENUM = pl.Enum(["t9", "t10"])
+
+
+@pytest.mark.parametrize("build", BUILDS)
+@pytest.mark.parametrize(
+    "var_type, param_type",
+    [(ENUM, pl.String), (pl.String, ENUM), (ENUM, ENUM), (pl.String, pl.String)],
+)
+def test_same_labels_in_another_order(build, var_type, param_type):
+    """The Enum has t9 before t10, strings sort t10 before t9: the frames have the same labels and the
+    same number of rows, each in the order of its own type."""
+    var_steps = ["t9", "t10"] if var_type == ENUM else ["t10", "t9"]
+    param_steps = ["t9", "t10"] if param_type == ENUM else ["t10", "t9"]
+    value = {"t9": 9.0, "t10": 10.0}
     pb = Problem(dense_axes=("t",))
-    idx = pl.DataFrame({"t": ["t2", "t1"]}, schema={"t": pl.Enum(["t2", "t1"])})
-    v = pb.add_var("v", ("t",), idx)
-    k = _p("t", {("t1",): 10.0, ("t2",): 20.0})
+    rows = [(n, t) for n in ("n1", "n2") for t in var_steps]
+    idx = _df("nt", rows).cast({"t": var_type})
+    v = pb.add_var("v", ("n", "t"), idx, lower=0.0, upper=10.0)
+    k = pl.DataFrame({"t": param_steps, "value": [value[t] for t in param_steps]})
+    k = Param(("t",), k.cast({"t": param_type}))
     pb.add_cstr("c", over=idx, sense="<=", lhs_terms={"e": v * k}, rhs_terms={"r": 1.0})
-    assert canonical(pb) == {(0, 0): 20.0, (1, 1): 10.0}
+    pb.set_objective(v, sense="max")
+    assert BUILDS[build](pb) == {(i, i): value[t] for i, (_, t) in enumerate(rows)}
 
 
 def test_repeated_key_in_a_grid():

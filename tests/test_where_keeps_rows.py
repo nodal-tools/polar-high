@@ -255,7 +255,7 @@ def _largest_join(monkeypatch, pb) -> tuple[dict, int]:
             return real_plan(*args, **kw)
 
     monkeypatch.setattr(engine, "_build_lhs_pruned_plan", plan)
-    cells = _canonical(pb)
+    cells = canonical(pb)
     assert joined
     return cells, max(lf.select(pl.len()).collect().item() for lf in joined)
 
@@ -284,11 +284,11 @@ def test_repeated_rows_in_a_frame(pushdown):
     """(n1,t1) twice in a frame that adds t: the coefficient counts twice, 2 * 0.5 * 3.  In a frame that
     only filters it counts once."""
     twice = _df("nt", [("n1", "t1"), ("n1", "t1"), ("n1", "t2")])
-    got = _canonical(_problem(lambda v: Where(v * A, twice) * T))
+    got = canonical(_problem(lambda v: Where(v * A, twice) * T))
     assert _named(got) == pytest.approx(
         {(f"n1/{d}/{t}", f"n1/{d}"): x for d in ("d1", "d2") for t, x in (("t1", 3.0), ("t2", 3.5))}
     )
-    got = _canonical(_problem(lambda v: Where(v * A, _df("nd", [("n1", "d1"), ("n1", "d1")]))))
+    got = canonical(_problem(lambda v: Where(v * A, _df("nd", [("n1", "d1"), ("n1", "d1")]))))
     assert _named(got) == pytest.approx({(f"n1/d1/{t}", "n1/d1"): 0.5 for t in ("t1", "t2")})
 
 
@@ -297,7 +297,7 @@ def test_filter_with_other_enum_categories_is_an_error(pushdown):
     first = N1_T.with_columns(pl.col("t").cast(pl.Enum(["t1", "t2"])))
     second = pl.DataFrame({"t": ["t1"]}, schema={"t": pl.Enum(["t1", "t3"])})
     with pytest.raises(ValueError, match="cannot align Enum dtypes on join key 't'"):
-        _canonical(_problem(lambda v: Where(Where(v * A * A, first), second)))
+        canonical(_problem(lambda v: Where(Where(v * A * A, first), second)))
 
 
 @pytest.mark.parametrize("dense", [False, True], ids=["plain", "dense_axes"])
