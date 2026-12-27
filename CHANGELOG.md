@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later one was taken to have the same labels in the same order.  A later
   Param with reordered or shifted labels (a rolled time axis) was written
   by position.  The labels are now compared in every call.
+- **`WarmProblem.update_param` gave wrong coefficients without an error for a
+  Param inside a `Lag`**, `Lag(v * param, ...)`: the new value was taken at
+  the step of the row, not at the step that the lag frame points to.  It is
+  now taken where the build takes it.  When a row does not tell that step
+  (several source steps for one step, or a `Sum` over a dim that the source
+  step depends on), `update_param` raises a `ValueError`.
 - **`POLAR_HIGH_DISABLE_WHERE_PUSHDOWN=1`** did not join a `Where` frame that
   shares no column with the expression (a lost filter or a
   `ColumnNotFoundError`), and counted a term once for every repeated row of

@@ -3776,6 +3776,74 @@ class _CanonicalMatrix:
         self.row_names = row_names
 
 
+class _LaggedSource:
+    """A named Param inside a :func:`Lag`, as an entry of ``_Term.param_sources``.
+
+    After the Lag a row of the term has the step ``t``, but the Param's value came from the step ``lag_col``
+    of the lag frame.  :meth:`keys_of` goes back through the Lags to the labels the value was taken at, for
+    ``WarmProblem``'s tracking.  Such a term has no ``var_source``, so no builder reads this entry."""
+
+    __slots__ = ("param", "steps")
+
+    def __init__(self, param: Param, steps: tuple[tuple, ...]):
+        self.param = param
+        # One (lag frame, time dim, lag column, other join columns) per Lag, the first written first.
+        self.steps = steps
+
+    @property
+    def name(self) -> str | None:
+        return self.param.name
+
+    @property
+    def dims(self) -> tuple[str, ...]:
+        return self.param.dims
+
+    @property
+    def frame(self) -> pl.DataFrame:
+        return self.param.frame
+
+    @classmethod
+    def after_lag(cls, source, step: tuple):
+        """``source`` after one more Lag; unchanged when the Lag does not move its labels, or when nothing
+        can track it (no name)."""
+        if isinstance(source, cls):
+            return cls(source.param, (*source.steps, step))
+        if source.name is None or step[1] not in source.dims:
+            return source
+        return cls(source, (step,))
+
+    def after_sum(self, over: set[str]) -> _LaggedSource:
+        """After a Sum the term's rows no longer tell the labels of ``over``."""
+        return _LaggedSource(
+            self.param,
+            tuple(
+                (lf, None if dim in over else dim, col, [c for c in carry if c not in over])
+                for lf, dim, col, carry in self.steps
+            ),
+        )
+
+    def keys_of(self, rows: pl.DataFrame) -> pl.DataFrame | None:
+        """The Param's labels for each of the term's ``rows``, or ``None`` when a row does not tell them:
+        a step that looks at several steps, or a label that a Sum took away."""
+        labels = rows.drop("_rid", "col_id", "coef", strict=False).with_row_index("__row")
+        for lag_lf, time_dim, lag_col, carry in reversed(self.steps):
+            if time_dim is None:
+                return None
+            on = [*carry, time_dim]
+            look = lag_lf.select(*on, pl.col(lag_col).alias("__source")).unique()
+            wanted, look = _align_enum_join_keys(labels.lazy(), look, on)
+            look = collect_in_join_order(look.join(wanted.select(on).unique(), on=on, how="semi"))
+            if look.select(on).n_unique() < look.height:
+                return None
+            labels = (
+                _aligned_join(labels, look, on=on, how="left")
+                .drop(time_dim)
+                .rename({"__source": time_dim})
+            )
+        keys = labels.sort("__row").select(*self.dims)
+        return keys.cast(dict(self.frame.select(*self.dims).schema), strict=False)
+
+
 def _split_terms(terms: dict, side: str) -> tuple[Expr | None, Param | float]:
     """Sort {label: term} into (variable Expr, constant Param-or-float).
     Variable terms are summed into a single Expr; constant terms are
@@ -3873,7 +3941,12 @@ def Lag(var, lag_frame: pl.DataFrame, time_dim: str, lag_col: str) -> Expr:
             _Term(
                 j.select(*[d for d in term_dims if d != time_dim], time_dim, "col_id", "coef"),
                 term_dims,
-                param_sources=t.param_sources,
+                param_sources=None
+                if t.param_sources is None
+                else [
+                    (_LaggedSource.after_lag(p, (lag_lf, time_dim, lag_col, carry)), s)
+                    for p, s in t.param_sources
+                ],
                 shared_cols=_term_shares_cols(t),
             )
         )
@@ -4138,7 +4211,11 @@ def Sum(expr, over: tuple[str, ...] | str | None = None, where: pl.DataFrame | N
         psrc = t.param_sources
         if psrc is not None and over:
             over_set = set(over)
-            survivors = [(p, s) for (p, s) in psrc if not any(d in over_set for d in p.dims)]
+            survivors = [
+                (p.after_sum(over_set) if isinstance(p, _LaggedSource) else p, s)
+                for (p, s) in psrc
+                if not any(d in over_set for d in p.dims)
+            ]
             psrc = survivors if survivors else None
         shares = _term_shares_cols(t)
         reduced = [d for d in term_dims if d not in keep]
@@ -8681,6 +8758,9 @@ class WarmProblem:
         #                                multiplies or divides by the
         #                                ratio)
         self._param_cells: dict[str, dict] = {}
+        # Params with a cell whose labels cannot be told after a Lag:
+        # :meth:`update_param` refuses them.
+        self._unknown_lag_params: set[str] = set()
         # Output-flag preference set via :meth:`set_output_flag` BEFORE the
         # first solve().  ``None`` means "leave HiGHS at its default"; once
         # the handle is built the flag is applied immediately and this
@@ -9633,6 +9713,8 @@ class WarmProblem:
           missing from ``new_param`` get ``0.0``.  A Param whose labels
           shifted (e.g. a rolled time axis) is therefore misplaced, not
           re-aligned by position.
+        * Inside a :func:`Lag` a cell gets the value of the step it came
+          from; where a row does not tell that step, this raises.
         * Values are in user space; the cached factors carry the Layer-2
           side vectors, and the small-value floor is judged on the
           user-space magnitude, as at build.
@@ -9644,6 +9726,13 @@ class WarmProblem:
                 f"update_param({param_name!r}): not declared mutable; "
                 f"call declare_mutable({param_name!r}) before the first "
                 f"solve(). Declared: {sorted(self._mutable_params)}"
+            )
+        if param_name in self._unknown_lag_params:
+            raise ValueError(
+                f"update_param({param_name!r}): the Param is inside a Lag, and a row of its term does not "
+                "tell which step the value came from (the lag frame gives a step several source steps, or "
+                "a Sum took away a dim that the source step depends on).  Rebuild the Problem with the new "
+                "values instead."
             )
         cells = self._param_cells.get(param_name)
         if cells is None or cells["rows"].size == 0:
@@ -10526,7 +10615,13 @@ class WarmProblem:
                         if missing_d:
                             continue
                         if pdims:
-                            keys_df = j.select(*pdims)
+                            if isinstance(pobj, _LaggedSource):
+                                keys_df = pobj.keys_of(j)
+                                if keys_df is None:
+                                    self._unknown_lag_params.add(pname)
+                                    continue
+                            else:
+                                keys_df = j.select(*pdims)
                             _kd_lhs = keys_df.with_row_index("__ridx")
                             _pdims_on = list(pdims)
                             _kd_lhs, _pf_rhs = _align_enum_join_keys(_kd_lhs, pobj.frame, _pdims_on)
@@ -10550,6 +10645,7 @@ class WarmProblem:
                                     factor=factor,
                                     direction=np.full(coefs.size, pdir, dtype=np.int8),
                                     dim_signature=tuple(pdims),
+                                    key_types=dict(pobj.frame.select(*pdims).schema),
                                 )
                             )
                         else:
@@ -10617,7 +10713,11 @@ class WarmProblem:
             factor = np.concatenate([c["factor"] for c in chunks])
             direction = np.concatenate([c["direction"] for c in chunks])
             if sig:
-                dim_keys = pl.concat([c["dim_keys"] for c in chunks])
+                keys = [c["dim_keys"] for c in chunks]
+                if any(k.schema != keys[0].schema for k in keys):
+                    # String in one term, Enum in another: take the Param's own types.
+                    keys = [k.cast(chunks[0]["key_types"], strict=False) for k in keys]
+                dim_keys = pl.concat(keys)
             else:
                 dim_keys = None
             self._param_cells[pname] = dict(
