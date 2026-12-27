@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -4503,6 +4503,26 @@ class Problem:
             total += 1 if rec.over is None else int(rec.over.height)
         return total
 
+    def cstr_index(self) -> list[tuple[str, pl.DataFrame | None]]:
+        """``[(name, over)]`` of every constraint family, in LP row order.
+
+        A family has ``over.height`` consecutive rows in the order of its
+        ``over`` frame, or one row when ``over`` is ``None``; the first
+        family starts at row 0.  The frames are references, not copies.
+
+        Pass it as ``Solution(constraints=...)`` when building a
+        :class:`Solution` from an out-of-process solve, so that
+        :meth:`Solution.dual` works.  Call it BEFORE
+        ``write_mps(release=True)``, which drops the families; on a
+        released Problem it raises :class:`RuntimeError`.
+        """
+        if self._released:
+            raise RuntimeError(
+                "Problem.cstr_index: the constraint families of this Problem were released; "
+                "call it before write_mps(release=True) / solve(save_memory=True)"
+            )
+        return [(name, over) for name, _proto, over in self._cstrs]
+
     # -- objective -------------------------------------------------------
 
     def set_objective(self, expr: Expr | Var, sense: str = "min") -> None:
@@ -4934,6 +4954,7 @@ class Problem:
             highs_name_passer=result._highs_name_passer if sol_highs is not None else None,
             obj_offset=float(view.obj_offset),
             objective_scale=self._obj_scale,
+            constraints=self.cstr_index(),
         )
 
     def build_only(
@@ -6723,6 +6744,8 @@ class Problem:
         row_names: list[str] = []
         next_row = 0
 
+        # For :meth:`Solution.dual`; taken before ``save_memory`` drops the families.
+        cstr_index = self.cstr_index()
         for _fam_idx, (name, proto, over) in enumerate(self._cstrs):
             expr, sense, rhs = proto.expr, proto.sense, proto.rhs
 
@@ -7740,6 +7763,7 @@ class Problem:
             highs_name_passer=name_passer,
             obj_offset=obj_offset,
             objective_scale=self._obj_scale,
+            constraints=cstr_index,
         )
 
 
@@ -7950,6 +7974,21 @@ class SolveDiagnostics:
     user_scaled_max_dual_infeasibility: float | None = None
 
 
+def _index_with_values(index: pl.DataFrame | None, name: str, values) -> pl.DataFrame:
+    """``index`` plus a Float64 column ``name`` with a copy of ``values``; that
+    column alone when ``index`` is ``None``.
+
+    The copy matters: polars wraps a contiguous numpy array without copying,
+    so the frame would change with the solution's array.
+    """
+    column = pl.Series(name, np.array(values, dtype=np.float64))
+    if index is None:
+        return column.to_frame()
+    if name in index.columns:
+        raise ValueError(f"the index has a column named {name!r}, the name of the value column")
+    return index.with_columns(column)
+
+
 class Solution:
     """Read-only view of the solved LP.  Look up variable values by
     name; values come back as a polars frame ``(*dims, value)``."""
@@ -7971,6 +8010,7 @@ class Solution:
         highs_name_passer: Callable[[], None] | None = None,
         obj_offset: float = 0.0,
         objective_scale: float = 1.0,
+        constraints: Sequence[tuple[str, pl.DataFrame | None]] | None = None,
     ):
         self.optimal = optimal
         self.obj = obj
@@ -7987,9 +8027,22 @@ class Solution:
         # compatibility for callers that build :class:`Solution` directly
         # without a live HiGHS instance; the live solve paths populate it.
         self.col_dual = np.zeros(len(col_value), dtype=np.float64) if col_dual is None else col_dual
+        # The stand-in zeros above, which :meth:`reduced_cost` does not give
+        # out as reduced costs; ``None`` when real ones were passed.
+        self._col_dual_stand_in = self.col_dual if col_dual is None else None
         self.col_names = col_names
         self.row_names = row_names
         self._vars = vars
+        # Constraint family → (first row, ``over`` frame), from the
+        # ``[(name, over)]`` of :meth:`Problem.cstr_index`; ``None`` when the
+        # caller gave none.  Read by :meth:`dual`.
+        self._cstr_rows: dict[str, tuple[int, pl.DataFrame | None]] | None = None
+        if constraints is not None:
+            self._cstr_rows = {}
+            first_row = 0
+            for name, over in constraints:
+                self._cstr_rows[name] = (first_row, over)
+                first_row += 1 if over is None else over.height
         # Live ``highspy.Highs`` instance the solution came from.  Output
         # adapters (e.g. flextool's ``process_outputs`` writers, which read
         # MPS variable / row names directly off the solver) consume this.
@@ -8253,10 +8306,79 @@ class Solution:
             )
         return wide
 
+    def dual(self, name: str) -> pl.DataFrame:
+        """Duals of constraint family ``name``: ``(*over_columns, dual)``.
+
+        The index columns are those of the family's ``over`` frame (names,
+        order, dtypes and row order); a family without ``over`` gives the
+        one-row frame ``(dual,)`` and a family without rows an empty frame.
+
+        The values are the current :attr:`row_dual` (HiGHS' shadow prices
+        ∂obj/∂rhs, with any scaling still in it), copied.  HiGHS gives zeros
+        for a model with integer variables.  Rows appended with
+        :meth:`WarmProblem.add_cut_row` belong to no family; read them as
+        ``row_dual[row_id]``.
+
+        Raises :class:`KeyError` for an unknown family,
+        :class:`RuntimeError` when the solution has no duals or was built
+        without ``constraints=`` (see :meth:`Problem.cstr_index`), and
+        :class:`ValueError` when ``over`` has a column named ``dual`` or
+        :attr:`row_dual` is too short for the family's rows.
+        """
+        if self._cstr_rows is None:
+            raise RuntimeError(
+                "Solution.dual: this Solution was built without constraints=; "
+                "pass Problem.cstr_index(), taken before the Problem is released"
+            )
+        if name not in self._cstr_rows:
+            raise KeyError(f"constraint {name!r} not found in solution")
+        first_row, over = self._cstr_rows[name]
+        n_rows = 1 if over is None else over.height
+        if n_rows and (self.row_dual is None or len(self.row_dual) == 0):
+            raise RuntimeError("Solution.dual: the solution has no duals (row_dual is empty)")
+        if n_rows and first_row + n_rows > len(self.row_dual):
+            raise ValueError(
+                f"Solution.dual: constraint {name!r} has rows {first_row}..{first_row + n_rows - 1} "
+                f"but row_dual has {len(self.row_dual)} values"
+            )
+        values = self.row_dual[first_row : first_row + n_rows] if n_rows else []
+        return _index_with_values(over, "dual", values)
+
+    def reduced_cost(self, var_name: str) -> pl.DataFrame:
+        """Reduced costs of a variable: ``(*dims, reduced_cost)``, in the row
+        order of :meth:`value`; a scalar variable gives ``(reduced_cost,)``.
+
+        The values are the current :attr:`col_dual` (any scaling still in
+        it), copied.  HiGHS gives zeros for a model with integer variables.
+
+        Raises :class:`KeyError` for an unknown variable,
+        :class:`RuntimeError` when the solution has no reduced costs, and
+        :class:`ValueError` when a dim is named ``reduced_cost`` or
+        :attr:`col_dual` is too short for the variable's columns.
+        """
+        v = self._vars[var_name]
+        ids = v.frame["col_id"].to_numpy()
+        col_dual = self.col_dual
+        stand_in = self._col_dual_stand_in
+        no_values = col_dual is None or len(col_dual) == 0
+        if ids.size and (no_values or (stand_in is not None and col_dual is stand_in)):
+            raise RuntimeError("Solution.reduced_cost: the solution has no reduced costs")
+        if ids.size and int(ids.max()) >= len(col_dual):
+            raise ValueError(
+                f"Solution.reduced_cost: variable {var_name!r} has column {int(ids.max())} "
+                f"but col_dual has {len(col_dual)} values"
+            )
+        index = v.frame.select(v.dims) if v.dims else None
+        return _index_with_values(index, "reduced_cost", col_dual[ids] if ids.size else [])
+
     def constraint_dual(self, name: str) -> pl.DataFrame:
-        """Per-row dual values for a named constraint.  Returns a frame
-        ``(over_dims..., dual)`` if the constraint had ``over=`` rows,
-        else a single-row scalar frame ``(dual,)``."""
+        """Per-row dual values for a named constraint, found by row name.
+
+        Returns ``(key, dual)`` if the constraint had ``over=`` rows, where
+        ``key`` is the comma-joined index values as one string, else a
+        single-row scalar frame ``(dual,)``.  :meth:`dual` gives the index
+        as columns and does not scan the row names.
+        """
         # Walk row_names: each entry is "name[<key>]" or just "name" for
         # scalar.  Match leading prefix.
         prefix = f"{name}["
@@ -8482,6 +8604,8 @@ class WarmProblem:
         self._row_names: list[str] | None = None
         # base_row / row_count / over / axis_cols per cstr name
         self._cstr_meta: dict[str, dict] = {}
+        # ``Problem.cstr_index()`` of the build, for :meth:`Solution.dual`
+        self._cstr_index: list[tuple[str, pl.DataFrame | None]] = []
         # cstr_name → ndarray of original RHS values (so update_rhs can
         # rebroadcast onto the original axis correctly)
         # var_name → ndarray of col_ids in declaration order
@@ -9827,6 +9951,7 @@ class WarmProblem:
             highs_name_passer=self._solution_name_passer(),
             obj_offset=self._obj_offset,
             objective_scale=self._p._obj_scale,
+            constraints=self._cstr_index,
         )
 
     def solve_with_fallback(self, fallback_options: dict) -> tuple[Solution, str]:
@@ -10064,6 +10189,7 @@ class WarmProblem:
         _rf = p._layer2_row_factor
         _cf = p._layer2_col_factor
         track_acc: dict[str, list[dict]] = {}
+        self._cstr_index = p.cstr_index()
         next_row = 0
         if _sp_on:
             _sp_emit(
