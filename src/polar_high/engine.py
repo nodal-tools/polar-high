@@ -1267,6 +1267,51 @@ def _join_map_frames(
     return _apply_where_frames(acc, dims, tuple(late)), list(dims)
 
 
+def _keep_labels_of(
+    lazy: pl.LazyFrame,
+    dims: list[str] | tuple[str, ...],
+    map_frames: tuple[tuple[pl.LazyFrame, frozenset[str]], ...],
+    row_index_lf: pl.LazyFrame | None = None,
+    axis_cols: list[str] | tuple[str, ...] = (),
+) -> pl.LazyFrame:
+    """The rows of ``lazy`` whose labels are in the constraint's rows, when given, and in every map frame: a
+    semi-join with each on the dims in common."""
+    bounds = [] if row_index_lf is None else [(row_index_lf, list(axis_cols))]
+    bounds.extend((mf, mf.collect_schema().names()) for mf, _ in map_frames)
+    for other, names in bounds:
+        on = [d for d in dims if d in names]
+        if on:
+            lazy = _aligned_join(lazy, other.select(on), on=on, how="semi")
+    return lazy
+
+
+def _widen_by_row_index(
+    acc: pl.LazyFrame,
+    acc_dims: list[str],
+    row_index_lf: pl.LazyFrame,
+    axis_cols: list[str],
+    map_frames: tuple[tuple[pl.LazyFrame, frozenset[str]], ...],
+    factor: Param,
+) -> pl.LazyFrame:
+    """Give the accumulator the dims that ``map_frames`` add, with only the labels that can reach a row of
+    the constraint: the constraint's own keys, narrowed to those that the frames and ``factor`` have.
+
+    Joined straight on, a frame that is wide in a new dim makes ``|Var| x |frame|`` rows of which a sparse
+    ``factor`` or constraint keeps a few.  The keys are distinct, so they change no multiplicity; the caller
+    joins the frames after this, on all their columns, which filters and repeats rows as the frames say."""
+    extras = [c for c in axis_cols if any(c in e for _, e in map_frames)]
+    if len(extras) < len(frozenset().union(*(e for _, e in map_frames))):
+        return acc  # a dim that the constraint does not have: nothing to narrow by
+    shared = [d for d in acc_dims if d in axis_cols]
+    cols = shared + extras
+    keys = _keep_labels_of(row_index_lf.select(cols).unique(), cols, map_frames)
+    on = [c for c in cols if c in factor.dims]
+    keys = _aligned_join(keys, factor.lazy.select(on), on=on, how="semi")
+    if shared:
+        return _aligned_join(acc, keys, on=shared, how="inner")
+    return acc.join(keys, how="cross")
+
+
 def _build_lhs_pruned_plan(
     row_index_lf: pl.LazyFrame,
     axis_cols: list[str],
@@ -1310,10 +1355,10 @@ def _build_lhs_pruned_plan(
     shared cols narrow the seed AND each per-atomic accumulator via
     semi-join (exactly like ``where_frames``); the dim-extending
     inner-join (which produces the extras columns) is applied via
-    :func:`_apply_where_map_frames` as late as it can be: before the first
-    Param that has one of the frame's extras (in the written expression the
-    frame came before that Param; joined after it, the extras would come from
-    the Param's rows), otherwise AFTER the chain rebuild, just before
+    :func:`_apply_where_map_frames` as late as it can be: with the first
+    Param that has one of the frame's extras (right after it when it has all
+    of them, else before it; both narrowed by the constraint, so that no
+    join has the size of Var times frame), otherwise AFTER the chain rebuild, just before
     the final row_index attach — at which point ``on`` may include the
     extras columns (they are now present in the accumulator).  A caller
     passes all map frames of the term (:func:`_rebuild_map_frames`).
@@ -1345,15 +1390,26 @@ def _build_lhs_pruned_plan(
     pending = tuple(where_map_frames or ())
     for atomic, direction in param_sources:
         needed = [i for i, (_, extras) in enumerate(pending) if extras.intersection(atomic.dims)]
+        atomic_lf = atomic.lazy
+        frames_after: tuple[tuple[pl.LazyFrame, frozenset[str]], ...] = ()
         if needed:
             # The frames before a needed one may add a column it joins on.
             k = needed[-1] + 1
-            acc, acc_dims = _join_map_frames(acc, acc_dims, pending[:k], where_frames)
-            pending = pending[k:]
+            frames, pending = pending[:k], pending[k:]
             _map_semi = tuple(f for f, _ in pending)
+            if frozenset().union(*(e for _, e in frames)).issubset(atomic.dims) and (
+                set(acc_dims).intersection(atomic.dims)
+            ):
+                # The Param has all the added dims: join it first, only with
+                # rows that the frames and the constraint can keep, and the
+                # frames after it, then on all their columns.
+                atomic_lf = _keep_labels_of(atomic_lf, atomic.dims, frames, row_index_lf, axis_cols)
+                frames_after = frames
+            else:
+                acc = _widen_by_row_index(acc, acc_dims, row_index_lf, axis_cols, frames, atomic)
+                acc, acc_dims = _join_map_frames(acc, acc_dims, frames, where_frames)
         shared = [d for d in acc_dims if d in atomic.dims]
         new_dims = list(dict.fromkeys(acc_dims + list(atomic.dims)))
-        atomic_lf = atomic.lazy
         if shared:
             # Pre-prune the atomic Param by the accumulator's key set —
             # mirror of the RHS prune-down's per-atomic semi-join so the
@@ -1386,6 +1442,8 @@ def _build_lhs_pruned_plan(
                 *new_dims, "col_id", "coef"
             )
         acc_dims = new_dims
+        if frames_after:
+            acc, acc_dims = _join_map_frames(acc, acc_dims, frames_after, where_frames)
         if where_frames is not None:
             # After each atomic step, narrow the accumulator by any
             # where_frames that now overlap with new acc_dims — mirror of
@@ -3874,15 +3932,18 @@ def Where(expr, frame: pl.DataFrame) -> Expr:
         shared = [c for c in frame_cols if c in term_cols]
         extra = tuple(c for c in frame_cols if c not in term_cols)
         if disabled:
-            # Safety fallback: eager
-            # inner-join + clear all leaf-rebuild metadata.  A frame that
-            # shares no column with the term is cross-joined, as in
-            # :func:`_apply_where_map_frames`.
+            # Safety fallback: join at once and clear all leaf-rebuild
+            # metadata, with the rows of the deferred path: a pure filter is
+            # a semi-join (:func:`_apply_where_frames`), a frame that adds
+            # dims an inner join, or a cross join without a common column
+            # (:func:`_apply_where_map_frames`).
             f = t.lazy
-            if shared:
+            if not extra:
+                f = _apply_where_frames(f, t.dims, (frame_lf,))
+            elif shared:
                 f, frame_lf_a = _align_enum_join_keys(f, frame_lf, shared)
                 f = f.join(frame_lf_a, on=shared, how="inner")
-            elif extra:
+            else:
                 f = f.join(frame_lf, how="cross")
             new.append(
                 _Term(
