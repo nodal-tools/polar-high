@@ -2339,7 +2339,9 @@ def _build_sum_block_coo_relabel(
     # --- Step 1: bake pure-filter Where frames + pre-prune the Var seed by
     # the row_index key set (semi-join), exactly as _build_block_coo_plan.
     # Filtering preserves the seed's sort order (just narrows it).
-    var_on = [d for d in var_dims if d in axis_cols]
+    # Only dims the term still has: a reduced dim that the constraint has too
+    # says nothing about the rows a column stands in.
+    var_on = [d for d in var_dims if d in on]
     var_lf = var_source.frame.lazy()
     if meta.where_frames is not None:
         var_lf = _apply_where_frames(var_lf, var_dims, meta.where_frames)

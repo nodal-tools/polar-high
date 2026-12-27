@@ -265,6 +265,17 @@ def test_term_on_the_right_side():
     assert got == pytest.approx({("n1/d1/t1", "n1/d1"): -0.45})
 
 
+def test_sum_over_a_dim_of_the_constraint(monkeypatch):
+    """The Sum is over all n, also over n1 that the constraint has no row for: 0.5 and 4 in the row of d1."""
+    monkeypatch.setenv("POLAR_HIGH_BLOCK_COO_MIN_DENSE", "1")
+    pb = Problem(dense_axes=("d",))
+    v = pb.add_var("v", ("n", "d"), _df("nd", ND))
+    over = _df("nd", [("n2", "d1")])
+    pb.add_cstr("c", over=over, sense="<=", lhs_terms={"e": Sum(v * A, over="n")}, rhs_terms={})
+    # Columns (n1,d1), (n1,d2), (n2,d1), (n2,d2).
+    assert _canonical(pb) == pytest.approx({(0, 0): 0.5, (0, 2): 4.0})
+
+
 def test_objective_term():
     """The cost of v(n1,d1) is 0.5 * 0.9; the other columns have none."""
     pb = _problem(lambda v: v * 1.0)

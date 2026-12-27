@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     stopped with a `ColumnNotFoundError`.
   - **`Sum(expr, over, where=filter)`** of a term with a Param, with
     `dense_axes` declared: `filter` was lost.
+- **A wrong LP without an error: `Sum(expr, over="n")` in a constraint that
+  has the dim `n` itself**, with `dense_axes` declared: the columns of every
+  `n` that the constraint has no row for were missing.  Since 2.4.0.
 - **`POLAR_HIGH_DISABLE_WHERE_PUSHDOWN=1`** did not join a `Where` frame that
   shares no column with the expression (a lost filter or a
   `ColumnNotFoundError`).
