@@ -237,3 +237,20 @@ def test_index_column_with_the_name_of_the_value_column_is_refused() -> None:
         sol.dual("c")
     with pytest.raises(ValueError, match="'reduced_cost'"):
         sol.reduced_cost("w")
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+def test_readers_of_a_scalar_variable(warm: bool) -> None:
+    """min 4 y, 2 y >= 5: y = 2.5; the row's dual is 4 / 2 = 2, so the reduced cost is 4 - 2 * 2 = 0."""
+    p = ph.Problem()
+    p.set_solver_options(QUIET)
+    y = p.add_var("y", dims=(), index=pl.DataFrame({"_": [0]}))
+    p.add_cstr("need", sense=">=", lhs_terms={"y": y * 2.0}, rhs_terms={"r": 5.0})
+    p.set_objective(y * 4.0)
+    sol = ph.WarmProblem(p).solve() if warm else p.solve()
+    assert sol.obj == pytest.approx(10.0, abs=1e-9)
+    _check(sol.value("y"), None, "value", [2.5])
+    _check(sol.value_wide("y"), None, "value", [2.5])
+    _check(sol.value_wide("y", time_dims=()), None, "value", [2.5])
+    _check(sol.reduced_cost("y"), None, "reduced_cost", [0.0])
+    _check(sol.dual("need"), None, "dual", [2.0])

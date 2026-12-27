@@ -8257,6 +8257,10 @@ class Solution:
         v = self._vars[var_name]
         ids = v.frame["col_id"].to_numpy()
         vals = self.col_value[ids]
+        if not v.dims:
+            # As in ``add_var``: polars >= 2.0 refuses to add a column of
+            # length 1 to the 0x0 frame of an empty ``select()``.
+            return pl.DataFrame({"value": vals})
         return v.frame.select(*v.dims).with_columns(value=pl.Series(vals))
 
     def value_wide(

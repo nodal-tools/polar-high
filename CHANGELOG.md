@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   families in row order, for a `Solution` built from an out-of-process
   solve; take the index before `write_mps(release=True)`.
 
+### Fixed
+
+- **`Solution.value()` and `value_wide()` of a scalar variable (`dims=()`)
+  failed under polars 2** with `InvalidOperationError: Series value, length 1
+  doesn't match the DataFrame height of 0`, after a solve that had
+  succeeded.  They return the one-row frame `(value,)` again, as under
+  polars 1.
+
 ## [3.16.1] — 2026-11-22
 
 ### Fixed
