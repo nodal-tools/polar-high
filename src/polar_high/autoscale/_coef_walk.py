@@ -85,8 +85,7 @@ from ..engine import (
     SumBlockMeta,
     Var,
     _align_enum_join_keys,
-    _apply_where_frames,
-    _apply_where_map_frames,
+    _apply_deferred_wheres,
     _block_coo_classify,
     _block_coo_disabled,
     _build_block_coo_plan,
@@ -94,6 +93,7 @@ from ..engine import (
     _build_sum_block_coo_plan,
     _div_by_scalar,
     _emit_block_coo_path,
+    _rebuild_map_frames,
     _sum_block_coo_classify,
     _sum_is_relabel,
     _SumBlockCooFallback,
@@ -256,7 +256,9 @@ class CoefWalkRecipe:
                 where_frames=meta.where_frames,
                 where_map_frames=meta.where_map_frames,
                 sum_block_meta=meta,
-                reduced_lazy=term.lazy,
+                reduced_lazy=_apply_deferred_wheres(
+                    term.lazy, term.dims, term.where_frames, term.where_map_frames
+                )[0],
                 reduced_dims=tuple(term.dims),
             )
         return cls(
@@ -264,7 +266,7 @@ class CoefWalkRecipe:
             param_sources=list(term.param_sources or []),
             coef_scalar=term.coef_scalar,
             where_frames=term.where_frames,
-            where_map_frames=term.where_map_frames,
+            where_map_frames=_rebuild_map_frames(term),
             sum_block_meta=None,
         )
 
@@ -1407,6 +1409,16 @@ def _build_constraint_batch_triple(
     return rids, cids, coef
 
 
+def _open_dims(recipe: CoefWalkRecipe) -> list[str]:
+    """The dims of a non-Sum recipe's term: the Var's, and those that a map frame or a Param adds."""
+    dims = list(recipe.var_source.dims)
+    for mf, extras in recipe.where_map_frames or ():
+        dims.extend(c for c in mf.collect_schema().names() if c in extras)
+    for p, _direction in recipe.param_sources:
+        dims.extend(p.dims)
+    return list(dict.fromkeys(dims))
+
+
 def _lhs_prune_down_collect(
     row_index_lf: pl.LazyFrame,
     axis_cols: list[str],
@@ -1425,14 +1437,7 @@ def _lhs_prune_down_collect(
     block arm rejects, etc.).
     """
     var = recipe.var_source
-    # Post-map open dims for the on-key: var dims plus any map extras.
-    open_dims = list(var.dims)
-    if recipe.where_map_frames is not None:
-        for mf, extras in recipe.where_map_frames:
-            for c in mf.collect_schema().names():
-                if c in extras and c not in open_dims:
-                    open_dims.append(c)
-    on = [d for d in open_dims if d in axis_cols]
+    on = [d for d in _open_dims(recipe) if d in axis_cols]
     plan = _build_lhs_pruned_plan(
         row_index_lf,
         axis_cols,
@@ -1444,49 +1449,6 @@ def _lhs_prune_down_collect(
         recipe.where_map_frames,
     )
     return collect_in_join_order(plan.select("_rid", "col_id", "coef"))
-
-
-def _deferred_where_map_frames(
-    reduced: pl.LazyFrame,
-    reduced_dims: tuple[str, ...],
-    where_map_frames: tuple[tuple[pl.LazyFrame, frozenset[str]], ...] | None,
-) -> tuple[tuple[pl.LazyFrame, frozenset[str]], ...] | None:
-    """Filter ``where_map_frames`` to the entries still DEFERRED on the
-    reduced lazy plan — the post-``Sum`` map-effect Wheres whose introduced
-    dim(s) the reduced plan does not yet physically carry.
-
-    ``recipe.where_map_frames`` (taken from the :class:`SumBlockMeta`)
-    carries BOTH:
-
-    * **pre-Sum** map frames — baked into the seed and then reduced by the
-      ``Sum``'s group_by, so their extras are already accounted for in
-      ``reduced`` (either surviving as a kept column, or summed out and no
-      longer claimed by ``reduced_dims``); re-applying their inner-join
-      would FAN OUT rows (a double-apply bug), and
-    * **post-Sum** map frames — recorded by a map-effect :func:`Where`
-      AFTER the ``Sum`` (the D1 forwarding path).  Their extras are claimed
-      by the term's ``dims`` (``reduced_dims``) but NOT yet physically in
-      ``reduced``'s schema; these are the ONLY ones the reduced plan must
-      still bake to reconstruct the block-COO path's coefficient support.
-
-    An entry is deferred iff it introduces at least one extra that is BOTH
-    claimed by ``reduced_dims`` AND absent from ``reduced``'s physical
-    schema.  A pre-Sum map whose extra survived sits in the schema; one
-    whose extra was summed out is not in ``reduced_dims`` — either way it is
-    correctly skipped, so no transform already baked into ``reduced`` is
-    re-applied.  Returns ``None`` when nothing is deferred (the common
-    case), so :func:`_apply_where_map_frames` is a no-op.
-    """
-    if where_map_frames is None:
-        return None
-    schema_cols = set(reduced.collect_schema().names())
-    rdim_set = set(reduced_dims)
-    deferred = tuple(
-        (mf, extras)
-        for (mf, extras) in where_map_frames
-        if any(c in rdim_set and c not in schema_cols for c in extras)
-    )
-    return deferred or None
 
 
 def _reduced_lazy_collect(
@@ -1506,32 +1468,9 @@ def _reduced_lazy_collect(
     groups are already complete in the reduced plan, so no group is split
     across batches.
 
-    Deferred recipe transforms
-    --------------------------
-    ``reduced_lazy`` carries the coefficient values, but a map-effect
-    :func:`Where` applied AFTER the ``Sum`` (the D1 forwarding path) leaves
-    its introduced dim(s) DEFERRED in ``recipe.where_map_frames`` — they
-    are claimed by ``reduced_dims`` (so the ``_rid`` ``on``-key references
-    them) yet NOT physically present in ``reduced_lazy``.  We must
-    reconstruct the SAME coefficient support the block-COO path would, so
-    before the ``_rid`` join we:
-
-    * bake the deferred map-effect frames via :func:`_apply_where_map_frames`
-      (the SAME helper the block-COO Sum builders use — reused, not
-      reimplemented) to MATERIALISE the introduced dim(s); only the
-      genuinely-deferred frames are applied (see
-      :func:`_deferred_where_map_frames`) so a pre-``Sum`` map already baked
-      into ``reduced_lazy`` is never re-applied (which would fan rows out),
-      and
-    * apply ``where_frames`` via :func:`_apply_where_frames` (an
-      order-preserving, idempotent semi-join on the columns physically
-      present), so a pure-filter :func:`Where`-after-``Sum`` constrains the
-      same row set the block-COO path would.  Filters already reflected in
-      ``reduced_lazy`` semi-join to a no-op, so applying the full set is
-      safe.
-
-    With the deferred dims materialised this is byte-identical to the
-    block-COO Sum path's emission for the batch's rows.
+    ``reduced_lazy`` holds the term's own deferred Where frames already
+    (:meth:`CoefWalkRecipe.from_term` bakes them), so a ``Where`` written
+    after the ``Sum`` constrains the same rows as on the block-COO path.
     """
     reduced = recipe.reduced_lazy
     if reduced is None:
@@ -1541,15 +1480,6 @@ def _reduced_lazy_collect(
             "so the term's reduced lazy plan is captured."
         )
     rdims = recipe.reduced_dims or ()
-    # Apply the deferred pure-filter Wheres (idempotent semi-join on the
-    # columns currently present) BEFORE the map bake, mirroring the Sum
-    # builders' ``where_frames`` → ``where_map_frames`` order.
-    reduced = _apply_where_frames(reduced, rdims, recipe.where_frames)
-    # Bake ONLY the genuinely-deferred map-effect frames so the introduced
-    # dim(s) (e.g. ``n``) the ``_rid`` ``on``-key needs are materialised.
-    deferred_map = _deferred_where_map_frames(reduced, rdims, recipe.where_map_frames)
-    if deferred_map is not None:
-        reduced, _red_dims = _apply_where_map_frames(reduced, rdims, deferred_map)
     on = [d for d in rdims if d in axis_cols]
     ri_a, red_a = _align_enum_join_keys(row_index_lf, reduced, on)
     plan = ri_a.join(red_a, on=on, how="inner").select("_rid", "col_id", "coef")
@@ -2035,7 +1965,11 @@ def _precompute_hoist(
     # --- Classify the block-COO spec ONCE (batch-invariant).
     if recipe.sum_block_meta is None:
         var = recipe.var_source
-        blk_on = list(var.dims) if mode == "column" else [d for d in var.dims if d in axis_cols]
+        blk_on = (
+            list(var.dims)
+            if mode == "column"
+            else [d for d in _open_dims(recipe) if d in axis_cols]
+        )
         spec = _block_coo_classify(_NonSumTermProxy(recipe), axis_cols, blk_on, dense_axes)
         verify_frame = var.frame
         verify_name = getattr(var, "name", None)

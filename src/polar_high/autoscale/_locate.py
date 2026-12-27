@@ -75,10 +75,9 @@ def _integer_cols(problem: Any) -> np.ndarray | None:
 
 
 def _bake(term: Any) -> tuple[pl.LazyFrame, tuple[str, ...]]:
-    from ..engine import _apply_where_frames, _apply_where_map_frames
+    from ..engine import _apply_deferred_wheres
 
-    lf = _apply_where_frames(term.lazy, term.dims, term.where_frames)
-    return _apply_where_map_frames(lf, term.dims, term.where_map_frames)
+    return _apply_deferred_wheres(term.lazy, term.dims, term.where_frames, term.where_map_frames)
 
 
 def _feed_rows(reducers: list, n_rows: int, cids: np.ndarray, coef: np.ndarray) -> None:

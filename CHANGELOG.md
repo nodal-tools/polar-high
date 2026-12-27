@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!--changelog-start-->
 
+## [Unreleased]
+
+### Fixed
+
+- **A wrong LP without an error: a `Where` could lose its row filter.**  All
+  versions since 2.4.0.  The term then stood in rows (or for columns) that
+  the filter excludes.  Affected expressions:
+  - **`Where(expr, frame) * param` or `/ param`**, when `frame` adds a dim and
+    `param` has that dim, in a term with two or more Params in all (before
+    or after the `Where`; `Param.scalar` counts).  The term stood in every row
+    that the Params have.  When `frame` added a further dim that no Param
+    has, the build stopped with a `ColumnNotFoundError`.
+  - **`Where(Where(expr, frame), filter)`**, when `filter` is on a dim that
+    `frame` added: `filter` was lost for that dim in a term with two or more
+    Params, and with `dense_axes` also after a `Sum`.  Otherwise the build
+    stopped with a `ColumnNotFoundError`.
+  - **`Sum(expr, over, where=filter)`** of a term with a Param, with
+    `dense_axes` declared: `filter` was lost.
+- **`POLAR_HIGH_DISABLE_WHERE_PUSHDOWN=1`** did not join a `Where` frame that
+  shares no column with the expression (a lost filter or a
+  `ColumnNotFoundError`).
+- The coefficient ranges that autoscaling reads had the same faults, and
+  counted a term in too many rows when a Param added a dim to it.
+
 ## [3.16.1] — 2026-11-22
 
 ### Fixed
