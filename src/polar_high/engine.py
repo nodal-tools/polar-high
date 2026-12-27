@@ -3901,15 +3901,18 @@ def Where(expr, frame: pl.DataFrame) -> Expr:
         shared = [c for c in frame_cols if c in term_cols]
         extra = tuple(c for c in frame_cols if c not in term_cols)
         if disabled:
-            # Safety fallback: eager
-            # inner-join + clear all leaf-rebuild metadata.  A frame that
-            # shares no column with the term is cross-joined, as in
-            # :func:`_apply_where_map_frames`.
+            # Safety fallback: join at once and clear all leaf-rebuild
+            # metadata, with the rows of the deferred path: a pure filter is
+            # a semi-join (:func:`_apply_where_frames`), a frame that adds
+            # dims an inner join, or a cross join without a common column
+            # (:func:`_apply_where_map_frames`).
             f = t.lazy
-            if shared:
+            if not extra:
+                f = _apply_where_frames(f, t.dims, (frame_lf,))
+            elif shared:
                 f, frame_lf_a = _align_enum_join_keys(f, frame_lf, shared)
                 f = f.join(frame_lf_a, on=shared, how="inner")
-            elif extra:
+            else:
                 f = f.join(frame_lf, how="cross")
             new.append(
                 _Term(

@@ -5,7 +5,11 @@ A program is a nested tuple (see :func:`random_program`).  :func:`build` turns i
 
 * ``Param`` multiply / divide: every pair of term row and Param row that agree on their common dims;
 * ``Where``: the same with the frame's rows (a frame that adds no dim only filters);
+* ``Lag``: the row of step ``t`` is the term's row of step ``tp``, for each row of the lag frame;
 * ``Sum``: add up the rows that agree on the dims left and on the column.
+
+The frames can repeat rows or be empty, the rows of a Var can share a column, and with ``rng`` given to
+:func:`build` the labels are strings or Enums, whose categories can stand in another order.
 
 :func:`expected_cells` attaches the terms to the constraint's rows, which gives the LP's ``(row, column)``
 coefficients to compare a build with.
@@ -18,7 +22,8 @@ import random
 
 import polars as pl
 
-from polar_high import Param, Problem, Sum, Where
+from polar_high import Lag, Param, Problem, Sum, Where
+from polar_high.engine import Var
 
 DIMS = ("n", "d", "t", "g")
 VALUES = {k: [f"{k}{i}" for i in range(1, 4 if k == "t" else 3)] for k in DIMS}
@@ -37,8 +42,10 @@ class Data:
             self.var_rows[name] = rows
         self.col_of = {}
         for name, rows in self.var_rows.items():
-            for r in rows:
-                self.col_of[(name, *r.values())] = len(self.col_of)
+            first = sum(len(r) for n, r in self.var_rows.items() if n < name)
+            per_col = 2 if sparse and rng.random() < 0.15 else 1
+            for i, r in enumerate(rows):
+                self.col_of[(name, *r.values())] = first + i // per_col
 
 
 def _grid(dims):
@@ -66,26 +73,37 @@ def _param(rng, depth=0):
     if rng.random() < 0.1:
         return ("leaf", (), [({}, rng.choice((0.5, 2.0, 3.0)))])
     dims = _dims(rng, 1, 2)
-    rows = _grid(dims) if rng.random() < 0.6 else _some(rng, _grid(dims))
+    rows = _grid(dims) if rng.random() < 0.6 else _spoil(rng, _some(rng, _grid(dims)))
     return ("leaf", dims, [(r, rng.choice((0.25, 0.5, 2.0, 3.0, 5.0, 7.0))) for r in rows])
 
 
-def random_rows(rng) -> list[dict]:
-    """The rows of a constraint over all four dims, some of them missing."""
-    return _some(rng, _grid(DIMS))
+def random_rows(rng, dims=DIMS) -> list[dict]:
+    """The rows of a constraint over ``dims``, some of them missing."""
+    return _some(rng, _grid(dims))
 
 
 def _where_rows(rng):
     dims = _dims(rng, 1, 3)
-    return dims, _some(rng, _grid(dims))
+    return dims, _spoil(rng, _some(rng, _grid(dims)))
+
+
+def _spoil(rng, rows: list) -> list:
+    """Now and then no rows at all, or one of them twice."""
+    x = rng.random()
+    return [] if x < 0.04 else [*rows, rng.choice(rows)] if x < 0.2 else rows
+
+
+def _lag_rows(rng):
+    dims = rng.choice((("t",), ("d", "t")))
+    return dims, [{**r, "tp": rng.choice(VALUES["t"])} for r in _some(rng, _grid(dims))]
 
 
 def random_program(rng: random.Random, max_ops: int = 6, depth: int = 0) -> tuple:
     prog: tuple = ("var", rng.choice(tuple(VAR_DIMS)))
     for _ in range(rng.randint(2, max_ops)):
         kind = rng.choices(
-            ("mul", "div", "scale", "neg", "where", "sum", "add", "sub"),
-            weights=(8, 3, 1, 1, 8, 2, 1 if depth == 0 else 0, 1 if depth == 0 else 0),
+            ("mul", "div", "scale", "neg", "where", "sum", "lag", "add", "sub"),
+            weights=(8, 3, 1, 1, 8, 2, 1, 1 if depth == 0 else 0, 1 if depth == 0 else 0),
         )[0]
         if kind in ("mul", "div"):
             prog = (kind, prog, _param(rng))
@@ -95,6 +113,8 @@ def random_program(rng: random.Random, max_ops: int = 6, depth: int = 0) -> tupl
             prog = ("neg", prog)
         elif kind == "where":
             prog = ("where", prog, *_where_rows(rng))
+        elif kind == "lag":
+            prog = ("lag", prog, *_lag_rows(rng))
         elif kind == "sum":
             where = _where_rows(rng) if rng.random() < 0.3 else None
             prog = ("sum", prog, _dims(rng, 0, 2), where)
@@ -108,50 +128,69 @@ def random_program(rng: random.Random, max_ops: int = 6, depth: int = 0) -> tupl
 # --------------------------------------------------------------------- #
 
 
-def _frame(dims, rows):
-    return pl.DataFrame(
+def _frame(dims, rows, rng=None, ordered=False):
+    """``rng`` picks the type of each label column; ``ordered`` keeps to types that sort like strings."""
+    frame = pl.DataFrame(
         {d: [r[d] for r in rows] for d in dims}, schema=dict.fromkeys(dims, pl.String)
     )
+    if rng is None:
+        return frame
+    types = {}
+    for d in dims:
+        labels = VALUES["t" if d == "tp" else d]
+        types[d] = rng.choice(
+            [pl.String, pl.Enum(labels), pl.Enum([*labels, "z"])]
+            + ([] if ordered else [pl.Enum(labels[::-1])])
+        )
+    return frame.cast(types)
 
 
-def build_param(p) -> Param:
+def build_param(p, rng=None) -> Param:
     if p[0] == "leaf":
         _, dims, rows = p
         if not dims:
             return Param.scalar(rows[0][1])
         value = pl.Series("value", [v for _, v in rows], dtype=pl.Float64)
-        return Param(dims, _frame(dims, [r for r, _ in rows]).with_columns(value))
-    a, b = build_param(p[1]), build_param(p[2])
+        return Param(dims, _frame(dims, [r for r, _ in rows], rng).with_columns(value))
+    a, b = build_param(p[1], rng), build_param(p[2], rng)
     return {"mul": lambda: a * b, "div": lambda: a / b, "add": lambda: a + b}[p[0]]()
 
 
-def build(prog, variables):
+def build(prog, variables, rng=None):
     kind = prog[0]
     if kind == "var":
         return variables[prog[1]]
-    e = build(prog[1], variables)
+    e = build(prog[1], variables, rng)
     if kind == "mul":
-        return e * build_param(prog[2])
+        return e * build_param(prog[2], rng)
     if kind == "div":
-        return (e * 1.0) / build_param(prog[2])
+        return (e * 1.0) / build_param(prog[2], rng)
     if kind == "scale":
         return e * prog[2]
     if kind == "neg":
         return -e
     if kind == "where":
-        return Where(e, _frame(prog[2], prog[3]))
+        return Where(e, _frame(prog[2], prog[3], rng))
+    if kind == "lag":
+        return Lag(e, _frame((*prog[2], "tp"), prog[3], rng), "t", "tp")
     if kind == "sum":
-        where = None if prog[3] is None else _frame(*prog[3])
+        where = None if prog[3] is None else _frame(*prog[3], rng)
         return Sum(e, over=prog[2], where=where)
-    other = build(prog[2], variables)
+    other = build(prog[2], variables, rng)
     return e + other if kind == "add" else e - other
 
 
-def add_vars(pb: Problem, data: Data) -> dict:
-    return {
-        name: pb.add_var(name, VAR_DIMS[name], _frame(VAR_DIMS[name], rows), lower=0.0, upper=10.0)
-        for name, rows in data.var_rows.items()
-    }
+def add_vars(pb: Problem, data: Data, rng=None) -> dict:
+    out = {}
+    for name, rows in data.var_rows.items():
+        dims = VAR_DIMS[name]
+        v = pb.add_var(name, dims, _frame(dims, rows, rng, ordered=True), lower=0.0, upper=10.0)
+        cols = [data.col_of[(name, *r.values())] for r in rows]
+        if len(set(cols)) < len(cols):
+            frame = v.frame.with_columns(col_id=pl.Series(cols, dtype=v.frame["col_id"].dtype))
+            v = Var(name, dims, frame, 0.0, 10.0)
+        out[name] = v
+    return out
 
 
 # --------------------------------------------------------------------- #
@@ -206,6 +245,17 @@ def _eval_term(prog, dims, rows):
             for q, w in prows
             if _agree(r, q)
         ]
+    if kind == "lag":
+        _, _, ldims, lrows = prog
+        if "t" not in dims:
+            return dims, rows
+        on = [d for d in ldims if d != "t" and d in dims]
+        return dims, [
+            ({**r, "t": q["t"]}, c, v)
+            for r, c, v in rows
+            for q in lrows
+            if r["t"] == q["tp"] and all(r[d] == q[d] for d in on)
+        ]
     if kind == "where":
         _, _, fdims, frows = prog
         if not set(fdims) - set(dims):
@@ -214,7 +264,7 @@ def _eval_term(prog, dims, rows):
             ({**r, **q}, c, v) for r, c, v in rows for q in frows if _agree(r, q)
         ]
     _, _, over, where = prog
-    if where is not None:
+    if where is not None and set(where[0]) & set(dims):
         rows = [x for x in rows if any(_agree(x[0], q) for q in where[1])]
     keep = tuple(d for d in dims if d not in over)
     acc: dict = {}

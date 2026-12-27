@@ -30,7 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `n` that the constraint has no row for were missing.  Since 2.4.0.
 - **`POLAR_HIGH_DISABLE_WHERE_PUSHDOWN=1`** did not join a `Where` frame that
   shares no column with the expression (a lost filter or a
-  `ColumnNotFoundError`).
+  `ColumnNotFoundError`), and counted a term once for every repeated row of
+  a frame that only filters.  It gives the rows of the default path now.
+- **`Where(Where(expr, frame), filter)` with Enum columns whose categories do
+  not nest** (neither has all categories of the other) stops with the
+  `ValueError` that names the column.  The filter was ignored for such a dim
+  before when the term had two or more Params.
 - The coefficient ranges that autoscaling reads had the same faults, and
   counted a term in too many rows when a Param added a dim to it.
 

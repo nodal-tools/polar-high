@@ -311,21 +311,88 @@ def test_pushdown_stays_on(monkeypatch):
     assert "CROSS JOIN" not in plans[0]
 
 
+def _largest_join(monkeypatch, pb) -> tuple[dict, int]:
+    """The cells of ``pb``, and the rows of the largest join result in the leaf rebuilds of ``pb``."""
+    joined = []
+    real_plan, real_join = engine._build_lhs_pruned_plan, pl.LazyFrame.join
+
+    def join(self, *args, **kw):
+        out = real_join(self, *args, **kw)
+        joined.append(out)
+        return out
+
+    def plan(*args, **kw):
+        with monkeypatch.context() as m:
+            m.setattr(pl.LazyFrame, "join", join)
+            return real_plan(*args, **kw)
+
+    monkeypatch.setattr(engine, "_build_lhs_pruned_plan", plan)
+    cells = _canonical(pb)
+    assert joined
+    return cells, max(lf.select(pl.len()).collect().item() for lf in joined)
+
+
+@pytest.mark.parametrize("sparse", ["param", "constraint", "both"])
+def test_a_wide_frame_is_not_joined_in_full(monkeypatch, sparse):
+    """20 n, 50 t, a frame with every t.  The Param and / or the constraint has one t for each n, another
+    one for each: 20 rows of the 1000 can get a coefficient, and no join has more than the 1000 rows that
+    the constraint has (20 when the constraint is sparse)."""
+    n, t = [f"n{i}" for i in range(20)], [f"t{i}" for i in range(50)]
+    few = _df("nt", [(n[i], t[2 * i]) for i in range(20)])
+    full = _df("nt", [(a, b) for a in n for b in t])
+    pb = Problem()
+    v = pb.add_var("v", ("n",), _df("n", [(a,) for a in n]), upper=1.0)
+    k = Param(("n", "t"), (full if sparse == "constraint" else few).with_columns(value=pl.lit(3.0)))
+    a = Param(("n",), _df("n", [(a,) for a in n]).with_columns(value=pl.lit(2.0)))
+    over = full if sparse == "param" else few
+    term = Where(v * a, _df("t", [(b,) for b in t])) * k
+    pb.add_cstr("c", over=over, sense="<=", lhs_terms={"e": term}, rhs_terms={"r": 1.0})
+    cells, largest = _largest_join(monkeypatch, pb)
+    assert len(cells) == 20
+    assert largest == 20
+
+
+def test_repeated_rows_in_a_frame(pushdown):
+    """(n1,t1) twice in a frame that adds t: the coefficient counts twice, 2 * 0.5 * 3.  In a frame that
+    only filters it counts once."""
+    twice = _df("nt", [("n1", "t1"), ("n1", "t1"), ("n1", "t2")])
+    got = _canonical(_problem(lambda v: Where(v * A, twice) * T))
+    assert _named(got) == pytest.approx(
+        {(f"n1/{d}/{t}", f"n1/{d}"): x for d in ("d1", "d2") for t, x in (("t1", 3.0), ("t2", 3.5))}
+    )
+    got = _canonical(_problem(lambda v: Where(v * A, _df("nd", [("n1", "d1"), ("n1", "d1")]))))
+    assert _named(got) == pytest.approx({(f"n1/d1/{t}", "n1/d1"): 0.5 for t in ("t1", "t2")})
+
+
+def test_filter_with_other_enum_categories_is_an_error(pushdown):
+    """Neither Enum holds the other's categories, so the labels cannot be compared."""
+    first = N1_T.with_columns(pl.col("t").cast(pl.Enum(["t1", "t2"])))
+    second = pl.DataFrame({"t": ["t1"]}, schema={"t": pl.Enum(["t1", "t3"])})
+    with pytest.raises(ValueError, match="cannot align Enum dtypes on join key 't'"):
+        _canonical(_problem(lambda v: Where(Where(v * A * A, first), second)))
+
+
 @pytest.mark.parametrize("dense", [False, True], ids=["plain", "dense_axes"])
 def test_random_expressions(pushdown, dense):
-    """80 expressions of Params, Wheres, Sums, signs and sums of terms, seeds 0 to 79."""
+    """80 expressions of Params, Wheres, Lags, Sums, signs and sums of terms, seeds 0 to 79.  The labels
+    are strings or Enums, and every third constraint has one or two dims less than the term."""
     wrong = []
     for seed in range(80):
         rng = random.Random(seed)
         data = oracle.Data(rng, sparse=True)
         prog = oracle.random_program(rng)
-        over = oracle.random_rows(rng)
+        dims = oracle.DIMS
+        if seed % 3 == 0:
+            gone = oracle._dims(rng, 1, 2)
+            dims = tuple(d for d in dims if d not in gone)
+            prog = ("sum", prog, gone, None)
+        over = oracle.random_rows(rng, dims)
         want = oracle.expected_cells(prog, data, over)
         pb = Problem(dense_axes=("t",) if dense else None)
-        term = oracle.build(prog, oracle.add_vars(pb, data))
+        term = oracle.build(prog, oracle.add_vars(pb, data, rng), rng)
         pb.add_cstr(
             "c",
-            over=oracle._frame(oracle.DIMS, over),
+            over=oracle._frame(dims, over, rng, ordered=True),
             sense="<=",
             lhs_terms={"e": term},
             rhs_terms={"r": 100.0},
