@@ -43,7 +43,7 @@ cut_dual = sol.row_dual[row_id]                 # read the appended row BY id
   **no auto-scaling for appended rows** — keep the master
   autoscale off, or pre-scale `coefs` so the cut lives on the built columns'
   scale. The appended row's dual is read by `Solution.row_dual[row_id]`, not
-  `constraint_dual` (which only knows named build-time rows).
+  `Solution.dual` (which only knows build-time constraint families).
 - **`WarmProblem.add_recourse_col(name, cost, lower, upper)`** appends a lazy
   recourse column for column-generation-style schemes; its value is read by
   `Solution.col_value[col_id]`.

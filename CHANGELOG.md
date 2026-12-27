@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!--changelog-start-->
 
+## [Unreleased]
+
+### Added
+
+- **`Solution.dual(name)`**: the duals of a constraint family as
+  `(*over_columns, dual)`, with the columns, dtypes and row order of the
+  family's `over` frame.  It reads no row names, so it takes no scan of the
+  LP, works after `save_memory=True`, and keeps index values that contain a
+  comma apart.  A family without rows gives an empty frame.
+  `constraint_dual` is unchanged.
+- **`Solution.reduced_cost(var_name)`**: the reduced costs of a variable as
+  `(*dims, reduced_cost)`.
+- **`Problem.cstr_index()`** and **`Solution(constraints=)`**: the constraint
+  families in row order, for a `Solution` built from an out-of-process
+  solve; take the index before `write_mps(release=True)`.
+
 ## [3.16.1] — 2026-11-22
 
 ### Fixed

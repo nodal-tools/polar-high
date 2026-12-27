@@ -38,7 +38,8 @@ sol.obj                              # scalar objective
 sol.optimal                          # True / False
 
 sol.value("v_flow")                  # DataFrame (*dims, value)
-sol.constraint_dual("balance")       # DataFrame (key, dual)  or  (dual,) scalar
+sol.dual("balance")                  # DataFrame (*over_columns, dual)  or  (dual,) scalar
+sol.reduced_cost("v_flow")           # DataFrame (*dims, reduced_cost)
 
 sol.highs.writeModel("model.lp")     # full LP in human-readable format
 sol.highs.writeModel("model.mps")    # MPS for solver benchmarking
@@ -58,9 +59,9 @@ result = (
 )
 ```
 
-`sol.constraint_dual()` currently returns a `key` string column rather
-than the individual dimension columns — parse it if you need to join on
-component parts.
+`sol.dual()` likewise returns the columns of the constraint's `over=`
+frame. The older `sol.constraint_dual()` returns the index as one
+comma-joined `key` string.
 
 If the solve was run with `highs_names="auto"` or `"never"` (see
 [Keeping LP names out of HiGHS](performance.md#keeping-lp-names-out-of-highs)),
@@ -117,13 +118,13 @@ print(sol.value("v_flow"))
 # │ west ┆ 2    ┆ 100.0 │
 # └──────┴──────┴───────┘
 
-print(sol.constraint_dual("balance"))
-# ┌──────────────┬───────┐
-# │ key          ┆ dual  │
-# ╞══════════════╪═══════╡
-# │ west,1       ┆ 1.0   │
-# │ west,2       ┆ 1.0   │
-# └──────────────┴───────┘
+print(sol.dual("balance"))
+# ┌──────┬──────┬──────┐
+# │ node ┆ hour ┆ dual │
+# ╞══════╪══════╪══════╡
+# │ west ┆ 1    ┆ 1.0  │
+# │ west ┆ 2    ┆ 1.0  │
+# └──────┴──────┴──────┘
 
 sol.highs.writeModel("energy.lp")
 ```
@@ -138,7 +139,7 @@ When two builds of the same model disagree on `obj`, check the
 constraint families one at a time:
 
 1. Same `cstr_row_count` per family?
-2. Same `constraint_dual` shape per family?
+2. Same `dual` shape per family?
 3. Same nonzero pattern in `model.lp`?
 
 Because the labelled-form `add_cstr(... lhs_terms={...}, rhs_terms={...})`
@@ -175,7 +176,7 @@ object model to learn.
 
 | Tool | Inspection API | Output type | Pre-solve row-count check |
 |---|---|---|---|
-| **polar-high** | `cstr_row_count`, `var.frame`, `value()`, `constraint_dual()` | polars DataFrame | `cstr_row_count()` before solve |
+| **polar-high** | `cstr_row_count`, `var.frame`, `value()`, `dual()` | polars DataFrame | `cstr_row_count()` before solve |
 | **Linopy** | `model.constraints[name].labels`, `solution.dual` | xarray DataArray/Dataset | not directly exposed |
 | **Pyomo** | `model.component_objects()`, `pyo.value()`, `model.dual[cstr]` | Pyomo ComponentData objects | not directly exposed |
 | **JuMP** | `print(model)`, `variable_by_name()`, `dual(cstr_ref)` | Julia scalar / iterator | not directly exposed |
