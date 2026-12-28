@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 import weakref
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -1629,6 +1629,53 @@ def _verify_dense_sorted(
         )
 
 
+def _same_labels(left: pl.DataFrame, right: pl.DataFrame, dims: list[str]) -> bool:
+    """Whether two frames have the same labels on ``dims`` row by row, so that a value column of one can be
+    used in the row order of the other.  A null equals nothing, as in a join.  One comparison per column."""
+    if left.height != right.height:
+        return False
+    left, right = _align_enum_join_keys(left, right, dims)
+    return all((left[d] == right[d]).fill_null(False).all() for d in dims)
+
+
+def _dense_blocks(
+    grid: pl.DataFrame, lead_dims: list[str], dense_dims: list[str]
+) -> tuple[int, pl.DataFrame] | None:
+    """``(number of blocks, the dense labels of one block)`` when the sorted ``grid`` is a full product of
+    its leading keys and its dense labels, else ``None``.
+
+    The row counts alone do not tell: ``(a,1) (a,1) (b,1) (b,2)`` has 2 x 2 rows too.  A sorted grid is
+    a full product when a block has distinct dense labels and every block repeats them: a leading key with
+    more rows than a block would hold two equal labels a block apart, hence equal ones in between.  This
+    counts distinct dense labels in one block only, not in the grid."""
+    n_lead = grid.select(lead_dims).n_unique() if lead_dims else 1
+    n_dense, rest = divmod(grid.height, n_lead)
+    if rest:
+        return None
+    labels = grid.select(dense_dims)
+    if labels[:n_dense].n_unique() != n_dense or (
+        n_lead > 1 and not _same_labels(labels[:-n_dense], labels[n_dense:], dense_dims)
+    ):
+        return None
+    return n_lead, labels[:n_dense]
+
+
+def _dense_values(
+    param_frame: pl.DataFrame, labels: pl.DataFrame, dense_dims: list[str]
+) -> np.ndarray | None:
+    """The values of a Param on exactly the dense axes, one per row of ``labels`` (the dense labels of a
+    block, from :func:`_dense_blocks`), or ``None`` when the Param does not have just these labels: the
+    caller then leaves the term to the joined path, which drops what has no partner.  The Param is sorted
+    only when its rows are not in the order of ``labels`` already."""
+    if param_frame.height != labels.height:
+        return None
+    if not _same_labels(param_frame, labels, dense_dims):
+        param_frame = _align_enum_join_keys(param_frame, labels, dense_dims)[0].sort(dense_dims)
+        if not _same_labels(param_frame, labels, dense_dims):
+            return None
+    return param_frame["value"].to_numpy().astype(np.float64, copy=False)
+
+
 def _block_coo_classify(
     term: _Term,
     axis_cols: list[str],
@@ -1984,7 +2031,7 @@ def _build_block_coo_plan(
     dense_spec: dict,
     keep_dims: tuple[str, ...] | None = None,
     *,
-    dense_param_vectors: dict[int, np.ndarray] | None = None,
+    dense_param_frames: dict[int, pl.DataFrame] | None = None,
 ) -> pl.DataFrame:
     """Evaluate a non-Sum ``Var × Param-chain`` LHS term via *positional*
     per-block numpy slice-multiply on the already-sorted Var grid, with NO
@@ -2047,17 +2094,12 @@ def _build_block_coo_plan(
     join); we verify that and fall back to the joined builder otherwise.
     Default ``None`` ⇒ the unchanged ``(_rid, col_id, coef)`` shape.
 
-    ``dense_param_vectors`` (perf hoist for the bounded coefficient walk) is
-    an optional ``{id(atomic): sorted-dense-value-array}`` cache for the
-    dense-only Param case: a dense-only Param's value vector (sorted by
-    ``dense_dims``) is BATCH-INVARIANT (the same vector is tiled onto every
-    leading block of every batch), so the walk collects it ONCE per term and
-    threads it here, letting each batch tile from the cached numpy buffer
-    instead of re-running ``atomic.lazy.collect().sort(dense_dims)``.  When a
-    Param is absent from the cache (or the cache is ``None``) the builder
-    collects it inline exactly as before — the cache is a pure speed hoist,
-    bit-identical (same sorted vector either way).  Default ``None`` ⇒ the
-    unchanged per-call collect (canonical-matrix callers).
+    ``dense_param_frames`` (perf hoist for the bounded coefficient walk) is
+    an optional ``{id(atomic): collected Param frame}`` cache for the
+    dense-only Params: such a Param is the same for every batch, so the walk
+    collects it ONCE per term instead of once per batch.  Its labels are
+    compared with the batch's (:func:`_dense_values`).  A Param that is not
+    in the cache is collected here.
     """
     var_dims = list(var_source.dims)
     var_on = [d for d in var_dims if d in axis_cols]
@@ -2111,12 +2153,13 @@ def _build_block_coo_plan(
     if where_frames is not None:
         return _build_block_coo_plan_joined(*_fallback_args)
 
-    n_dense = seed.select(dense_dims).n_unique()
-    n_lead = seed.select(non_dense_dims).n_unique() if non_dense_dims else 1
-    if n != n_lead * n_dense:
+    blocks = _dense_blocks(seed, non_dense_dims, dense_dims)
+    if blocks is None:
         # Sparse or ragged seed — blocks are not the full dense set in
         # identical order ⇒ positional slicing would mis-align.
         return _build_block_coo_plan_joined(*_fallback_args)
+    n_lead, dense_labels = blocks
+    n_dense = dense_labels.height
 
     # --- Step 3: positional path.  Block size = n_dense; there are n_lead
     # blocks laid end-to-end on the pre-sorted seed.  Build coef in numpy,
@@ -2172,22 +2215,15 @@ def _build_block_coo_plan(
                 coef = coef / repeated
 
         elif has_dense and not has_lead and shared == dense_dims:
-            # --- Case dense-only: one dense vector shared by every block.
-            # Sort the (small) Param by dense_dims, read its value array
-            # (must be length n_dense — else it's sparse on the dense axis
-            # ⇒ fall back), tile across all blocks, multiply.  The sorted
-            # dense vector is batch-invariant, so the bounded walk may supply
-            # it pre-collected via ``dense_param_vectors`` (keyed by id) — use
-            # the cached buffer when present, else collect+sort inline.
-            dense_vals = (
-                dense_param_vectors.get(id(atomic)) if dense_param_vectors is not None else None
-            )
+            # --- Case dense-only: one dense vector shared by every block,
+            # taken only when the Param has the labels of the block (else
+            # fall back), then tiled across all blocks.  The bounded walk
+            # supplies the collected Param via ``dense_param_frames``.
+            atomic_df = (dense_param_frames or {}).get(id(atomic))
+            if atomic_df is None:
+                atomic_df = collect_in_join_order(atomic.lazy)
+            dense_vals = _dense_values(atomic_df, dense_labels, dense_dims)
             if dense_vals is None:
-                atomic_df = collect_in_join_order(atomic.lazy).sort(dense_dims)
-                if atomic_df.height != n_dense:
-                    return _build_block_coo_plan_joined(*_fallback_args)
-                dense_vals = atomic_df["value"].to_numpy().astype(np.float64, copy=False)
-            elif dense_vals.size != n_dense:
                 return _build_block_coo_plan_joined(*_fallback_args)
             tiled = np.tile(dense_vals, n_lead)
             if direction >= 0:
@@ -2405,7 +2441,7 @@ def _build_sum_block_coo_relabel(
     dense_spec: dict,
     keep_dims: tuple[str, ...] | None = None,
     *,
-    dense_param_vectors: dict[int, np.ndarray] | None = None,
+    dense_param_frames: dict[int, pl.DataFrame] | None = None,
 ) -> pl.DataFrame:
     """Relabel fast-path for a ``Sum``-wrapped ``Var × Param-chain`` term
     when ``reduce_dims ⊆ var.dims`` (Phase C-3b).
@@ -2488,10 +2524,11 @@ def _build_sum_block_coo_relabel(
     # fallback sentinel rather than recursing into a joined backstop.)
     if meta.where_frames is not None:
         raise _SumBlockCooFallback("relabel: deferred filter present")
-    n_dense = seed.select(dense_dims).n_unique()
-    n_lead = seed.select(non_dense_dims).n_unique() if non_dense_dims else 1
-    if n != n_lead * n_dense:
+    blocks = _dense_blocks(seed, non_dense_dims, dense_dims)
+    if blocks is None:
         raise _SumBlockCooFallback("relabel: sparse/ragged Var seed")
+    n_lead, dense_labels = blocks
+    n_dense = dense_labels.height
 
     # --- Step 3: positional coef chain (mirror of _build_block_coo_plan).
     coef = np.full(n, coef_scalar, dtype=np.float64)
@@ -2538,19 +2575,13 @@ def _build_sum_block_coo_relabel(
                 coef = coef / repeated
 
         elif has_dense and not has_lead and shared == dense_dims:
-            # Dense-only: one dense vector shared by every block.  The sorted
-            # dense vector is batch-invariant, so the bounded walk may supply
-            # it pre-collected via ``dense_param_vectors`` (keyed by id) — use
-            # the cached buffer when present, else collect+sort inline.
-            dense_vals = (
-                dense_param_vectors.get(id(atomic)) if dense_param_vectors is not None else None
-            )
+            # Dense-only: one dense vector shared by every block, taken only
+            # when the Param has the labels of the block.
+            atomic_df = (dense_param_frames or {}).get(id(atomic))
+            if atomic_df is None:
+                atomic_df = collect_in_join_order(atomic.lazy)
+            dense_vals = _dense_values(atomic_df, dense_labels, dense_dims)
             if dense_vals is None:
-                atomic_df = collect_in_join_order(atomic.lazy).sort(dense_dims)
-                if atomic_df.height != n_dense:
-                    raise _SumBlockCooFallback("relabel: dense-only sparse")
-                dense_vals = atomic_df["value"].to_numpy().astype(np.float64, copy=False)
-            elif dense_vals.size != n_dense:
                 raise _SumBlockCooFallback("relabel: dense-only sparse")
             tiled = np.tile(dense_vals, n_lead)
             if direction >= 0:
@@ -2616,7 +2647,7 @@ def _build_sum_block_coo_plan(
     dense_spec: dict,
     keep_dims: tuple[str, ...] | None = None,
     *,
-    dense_param_vectors: dict[int, np.ndarray] | None = None,
+    dense_param_frames: dict[int, pl.DataFrame] | None = None,
 ) -> pl.DataFrame:
     """Evaluate a ``Sum``-wrapped ``Var × Param-chain`` LHS term (Phase
     C-3a) by rebuilding the unreduced product from the
@@ -2696,7 +2727,7 @@ def _build_sum_block_coo_plan(
             on,
             dense_spec,
             keep_dims,
-            dense_param_vectors=dense_param_vectors,
+            dense_param_frames=dense_param_frames,
         )
     if os.environ.get("POLAR_HIGH_BLOCK_COO_PROFILE") == "1":
         sys.stderr.write("[block_coo profile]\tkind=sum\tpath=combining\n")
@@ -3813,6 +3844,111 @@ class _CanonicalMatrix:
         self.row_names = row_names
 
 
+class _LaggedSource:
+    """A named Param inside a :func:`Lag`, as an entry of ``_Term.param_sources``.
+
+    After the Lag a row of the term has the step ``t``, but the Param's value came from the step ``lag_col``
+    of the lag frame.  :meth:`keys_of` goes back through the Lags to the labels the value was taken at, for
+    ``WarmProblem``'s tracking.  Such a term has no ``var_source``, so no builder reads this entry."""
+
+    __slots__ = ("param", "steps")
+
+    def __init__(self, param: Param, steps: tuple[tuple, ...]):
+        self.param = param
+        # One (lag frame, time dim, lag column, other join columns) per Lag, the first written first.
+        self.steps = steps
+
+    @property
+    def name(self) -> str | None:
+        return self.param.name
+
+    @property
+    def dims(self) -> tuple[str, ...]:
+        return self.param.dims
+
+    @property
+    def frame(self) -> pl.DataFrame:
+        return self.param.frame
+
+    @classmethod
+    def after_lag(cls, source, step: tuple):
+        """``source`` after one more Lag; unchanged when the Lag does not move its labels, or when nothing
+        can track it (no name)."""
+        if isinstance(source, cls):
+            return cls(source.param, (*source.steps, step))
+        if source.name is None or step[1] not in source.dims:
+            return source
+        return cls(source, (step,))
+
+    def after_sum(self, over: set[str]) -> _LaggedSource:
+        """After a Sum the term's rows no longer tell the labels of ``over``."""
+        return _LaggedSource(
+            self.param,
+            tuple(
+                (lf, None if dim in over else dim, col, [c for c in carry if c not in over])
+                for lf, dim, col, carry in self.steps
+            ),
+        )
+
+    def keys_of(self, rows: pl.DataFrame) -> pl.DataFrame | None:
+        """The Param's labels for each of the term's ``rows``, or ``None`` when a row does not tell them:
+        a step that looks at several steps, or a label that a Sum took away."""
+        labels = rows.drop("_rid", "col_id", "coef", strict=False).with_row_index("__row")
+        for lag_lf, time_dim, lag_col, carry in reversed(self.steps):
+            if time_dim is None:
+                return None
+            on = [*carry, time_dim]
+            look = lag_lf.select(*on, pl.col(lag_col).alias("__source")).unique()
+            wanted, look = _align_enum_join_keys(labels.lazy(), look, on)
+            look = collect_in_join_order(look.join(wanted.select(on).unique(), on=on, how="semi"))
+            if look.select(on).n_unique() < look.height:
+                return None
+            labels = (
+                _aligned_join(labels, look, on=on, how="left")
+                .drop(time_dim)
+                .rename({"__source": time_dim})
+            )
+        keys = labels.sort("__row").select(*self.dims)
+        return keys.cast(dict(self.frame.select(*self.dims).schema), strict=False)
+
+
+class _SummedSource:
+    """A named Param one of whose dims a :func:`Sum` took away, as an entry of ``_Term.param_sources``.
+
+    A coefficient of the term adds up values of several labels, so ``WarmProblem.update_param`` cannot
+    place new values by label.  The entry stays so that it can say so, instead of doing nothing.  It lets go
+    of the Param after a warm build (:meth:`release`)."""
+
+    __slots__ = ("name", "param_dims", "frame_of")
+    # It asks no label of the term's rows.
+    dims: tuple[str, ...] = ()
+
+    def __init__(self, param: Param):
+        self.name = param.name
+        self.param_dims = param.dims
+        self.frame_of: Param | None = param
+
+    def release(self) -> None:
+        """Keep only the name: the Param can be large, and the build was the last to read its values."""
+        self.frame_of = None
+
+    @property
+    def frame(self) -> pl.DataFrame | None:
+        return None if self.frame_of is None else self.frame_of.frame
+
+
+def _sources_after_sum(sources: list | None, over: set[str]) -> list | None:
+    """``_Term.param_sources`` after a Sum over ``over``.  A Param without a name is dropped with its dims:
+    nothing can track it."""
+    out = []
+    for p, s in sources or ():
+        if over.isdisjoint(p.dims):
+            out.append((p.after_sum(over) if isinstance(p, _LaggedSource) else p, s))
+        elif p.name is not None:
+            out.append((_SummedSource(p.param if isinstance(p, _LaggedSource) else p), s))
+    return out or None
+
+
 def _split_terms(terms: dict, side: str) -> tuple[Expr | None, Param | float]:
     """Sort {label: term} into (variable Expr, constant Param-or-float).
     Variable terms are summed into a single Expr; constant terms are
@@ -3910,7 +4046,12 @@ def Lag(var, lag_frame: pl.DataFrame, time_dim: str, lag_col: str) -> Expr:
             _Term(
                 j.select(*[d for d in term_dims if d != time_dim], time_dim, "col_id", "coef"),
                 term_dims,
-                param_sources=t.param_sources,
+                param_sources=None
+                if t.param_sources is None
+                else [
+                    (_LaggedSource.after_lag(p, (lag_lf, time_dim, lag_col, carry)), s)
+                    for p, s in t.param_sources
+                ],
                 shared_cols=_term_shares_cols(t),
             )
         )
@@ -4169,14 +4310,9 @@ def Sum(expr, over: tuple[str, ...] | str | None = None, where: pl.DataFrame | N
         # If the Sum collapses any of the source-Param's dim columns,
         # multiple cells (with different param values) get merged into
         # one — we can no longer recover the per-cell param contribution
-        # from the aggregated coef.  In that case we must drop the
-        # tracking metadata.  Tracking survives only when every source
-        # Param's dim_signature is contained in ``keep``.
-        psrc = t.param_sources
-        if psrc is not None and over:
-            over_set = set(over)
-            survivors = [(p, s) for (p, s) in psrc if not any(d in over_set for d in p.dims)]
-            psrc = survivors if survivors else None
+        # from the aggregated coef.  Such a named Param stays as a
+        # :class:`_SummedSource`.
+        psrc = _sources_after_sum(t.param_sources, set(over)) if over else t.param_sources
         shares = _term_shares_cols(t)
         reduced = [d for d in term_dims if d not in keep]
         if not _sum_groups_are_single_rows(t, reduced):
@@ -4724,6 +4860,26 @@ class Problem:
             total += 1 if rec.over is None else int(rec.over.height)
         return total
 
+    def cstr_index(self) -> list[tuple[str, pl.DataFrame | None]]:
+        """``[(name, over)]`` of every constraint family, in LP row order.
+
+        A family has ``over.height`` consecutive rows in the order of its
+        ``over`` frame, or one row when ``over`` is ``None``; the first
+        family starts at row 0.  The frames are references, not copies.
+
+        Pass it as ``Solution(constraints=...)`` when building a
+        :class:`Solution` from an out-of-process solve, so that
+        :meth:`Solution.dual` works.  Call it BEFORE
+        ``write_mps(release=True)``, which drops the families; on a
+        released Problem it raises :class:`RuntimeError`.
+        """
+        if self._released:
+            raise RuntimeError(
+                "Problem.cstr_index: the constraint families of this Problem were released; "
+                "call it before write_mps(release=True) / solve(save_memory=True)"
+            )
+        return [(name, over) for name, _proto, over in self._cstrs]
+
     # -- objective -------------------------------------------------------
 
     def set_objective(self, expr: Expr | Var, sense: str = "min") -> None:
@@ -5155,6 +5311,7 @@ class Problem:
             highs_name_passer=result._highs_name_passer if sol_highs is not None else None,
             obj_offset=float(view.obj_offset),
             objective_scale=self._obj_scale,
+            constraints=self.cstr_index(),
         )
 
     def build_only(
@@ -6938,6 +7095,8 @@ class Problem:
         row_names: list[str] = []
         next_row = 0
 
+        # For :meth:`Solution.dual`; taken before ``save_memory`` drops the families.
+        cstr_index = self.cstr_index()
         for _fam_idx, (name, proto, over) in enumerate(self._cstrs):
             expr, sense, rhs = proto.expr, proto.sense, proto.rhs
 
@@ -7947,6 +8106,7 @@ class Problem:
             highs_name_passer=name_passer,
             obj_offset=obj_offset,
             objective_scale=self._obj_scale,
+            constraints=cstr_index,
         )
 
 
@@ -8157,6 +8317,21 @@ class SolveDiagnostics:
     user_scaled_max_dual_infeasibility: float | None = None
 
 
+def _index_with_values(index: pl.DataFrame | None, name: str, values) -> pl.DataFrame:
+    """``index`` plus a Float64 column ``name`` with a copy of ``values``; that
+    column alone when ``index`` is ``None``.
+
+    The copy matters: polars wraps a contiguous numpy array without copying,
+    so the frame would change with the solution's array.
+    """
+    column = pl.Series(name, np.array(values, dtype=np.float64))
+    if index is None:
+        return column.to_frame()
+    if name in index.columns:
+        raise ValueError(f"the index has a column named {name!r}, the name of the value column")
+    return index.with_columns(column)
+
+
 class Solution:
     """Read-only view of the solved LP.  Look up variable values by
     name; values come back as a polars frame ``(*dims, value)``."""
@@ -8178,6 +8353,7 @@ class Solution:
         highs_name_passer: Callable[[], None] | None = None,
         obj_offset: float = 0.0,
         objective_scale: float = 1.0,
+        constraints: Sequence[tuple[str, pl.DataFrame | None]] | None = None,
     ):
         self.optimal = optimal
         self.obj = obj
@@ -8194,9 +8370,25 @@ class Solution:
         # compatibility for callers that build :class:`Solution` directly
         # without a live HiGHS instance; the live solve paths populate it.
         self.col_dual = np.zeros(len(col_value), dtype=np.float64) if col_dual is None else col_dual
+        # The stand-in zeros above, which :meth:`reduced_cost` does not give
+        # out as reduced costs; ``None`` when real ones were passed.
+        self._col_dual_stand_in = self.col_dual if col_dual is None else None
         self.col_names = col_names
         self.row_names = row_names
         self._vars = vars
+        # Set by :meth:`release_frames`: the column ids of the integer
+        # variables, which :meth:`solve_diagnostics` still needs.
+        self._released_integer_ids: np.ndarray | None = None
+        # Constraint family → (first row, ``over`` frame), from the
+        # ``[(name, over)]`` of :meth:`Problem.cstr_index`; ``None`` when the
+        # caller gave none.  Read by :meth:`dual`.
+        self._cstr_rows: dict[str, tuple[int, pl.DataFrame | None]] | None = None
+        if constraints is not None:
+            self._cstr_rows = {}
+            first_row = 0
+            for name, over in constraints:
+                self._cstr_rows[name] = (first_row, over)
+                first_row += 1 if over is None else over.height
         # Live ``highspy.Highs`` instance the solution came from.  Output
         # adapters (e.g. flextool's ``process_outputs`` writers, which read
         # MPS variable / row names directly off the solver) consume this.
@@ -8377,10 +8569,8 @@ class Solution:
         # HiGHS' LP); columns no family owns (e.g. appended recourse
         # columns) are continuous.
         continuous = np.ones(n_cols, dtype=bool)
-        for v in self._vars.values():
-            if getattr(v, "integer", False):
-                ids = v.frame["col_id"].to_numpy()
-                continuous[ids[ids < n_cols]] = False
+        ids = self._integer_col_ids()
+        continuous[ids[ids < n_cols]] = False
         tol_p = _highs_float_option(h, "primal_feasibility_tolerance", 1e-7)
         tol_d = _highs_float_option(h, "dual_feasibility_tolerance", 1e-7)
         kkt_tol = _highs_float_option(h, "kkt_tolerance", _HIGHS_DEFAULT_KKT_TOLERANCE)
@@ -8406,11 +8596,53 @@ class Solution:
             sense=sense,
         )
 
+    def _integer_col_ids(self) -> np.ndarray:
+        """Column ids of the integer variables."""
+        if self._released_integer_ids is not None:
+            return self._released_integer_ids
+        ids = [
+            v.frame["col_id"].to_numpy()
+            for v in self._vars.values()
+            if getattr(v, "integer", False)
+        ]
+        return np.concatenate(ids) if ids else np.empty(0, dtype=np.int64)
+
+    def release_frames(self) -> None:
+        """Drop the index frames this Solution holds, to free memory when it
+        is kept only for its numbers: the frames of the variables and the
+        ``over`` frames of the constraints.
+
+        Afterwards :meth:`value`, :meth:`value_wide`, :meth:`reduced_cost`
+        and :meth:`dual` raise :class:`RuntimeError`.  Everything else stays:
+        ``obj``, ``col_value``, ``col_dual``, ``row_dual``, the names,
+        ``highs``, :meth:`constraint_dual`, :meth:`solve_diagnostics`.
+        Only this Solution's references go: the Problem or
+        :class:`WarmProblem` it came from, and other Solutions of it, are
+        unaffected (and keep the frames alive while they exist).  Calling it
+        again does nothing.
+        """
+        self._released_integer_ids = self._integer_col_ids()
+        # New objects, not ``clear()``: the caller may hold the same dict.
+        self._vars = {}
+        self._cstr_rows = None
+
+    def _require_frames(self, method: str) -> None:
+        if self._released_integer_ids is not None:
+            raise RuntimeError(
+                f"Solution.{method}: the index frames of this Solution were dropped by "
+                "release_frames(); read the frames you need before that call"
+            )
+
     def value(self, var_name: str) -> pl.DataFrame:
         """Long-form per-variable solution: ``(*dims, value)``."""
+        self._require_frames("value")
         v = self._vars[var_name]
         ids = v.frame["col_id"].to_numpy()
         vals = self.col_value[ids]
+        if not v.dims:
+            # As in ``add_var``: polars >= 2.0 refuses to add a column of
+            # length 1 to the 0x0 frame of an empty ``select()``.
+            return pl.DataFrame({"value": vals})
         return v.frame.select(*v.dims).with_columns(value=pl.Series(vals))
 
     def value_wide(
@@ -8431,6 +8663,7 @@ class Solution:
         If ``solve_name`` is given, prepend a constant ``solve`` column
         for fuller flextool-output compatibility.
         """
+        self._require_frames("value_wide")
         v = self._vars[var_name]
         long = self.value(var_name)
         for td in time_dims:
@@ -8460,10 +8693,81 @@ class Solution:
             )
         return wide
 
+    def dual(self, name: str) -> pl.DataFrame:
+        """Duals of constraint family ``name``: ``(*over_columns, dual)``.
+
+        The index columns are those of the family's ``over`` frame (names,
+        order, dtypes and row order); a family without ``over`` gives the
+        one-row frame ``(dual,)`` and a family without rows an empty frame.
+
+        The values are the current :attr:`row_dual` (HiGHS' shadow prices
+        ∂obj/∂rhs, with any scaling still in it), copied.  HiGHS gives zeros
+        for a model with integer variables.  Rows appended with
+        :meth:`WarmProblem.add_cut_row` belong to no family; read them as
+        ``row_dual[row_id]``.
+
+        Raises :class:`KeyError` for an unknown family,
+        :class:`RuntimeError` when the solution has no duals or was built
+        without ``constraints=`` (see :meth:`Problem.cstr_index`), and
+        :class:`ValueError` when ``over`` has a column named ``dual`` or
+        :attr:`row_dual` is too short for the family's rows.
+        """
+        self._require_frames("dual")
+        if self._cstr_rows is None:
+            raise RuntimeError(
+                "Solution.dual: this Solution was built without constraints=; "
+                "pass Problem.cstr_index(), taken before the Problem is released"
+            )
+        if name not in self._cstr_rows:
+            raise KeyError(f"constraint {name!r} not found in solution")
+        first_row, over = self._cstr_rows[name]
+        n_rows = 1 if over is None else over.height
+        if n_rows and (self.row_dual is None or len(self.row_dual) == 0):
+            raise RuntimeError("Solution.dual: the solution has no duals (row_dual is empty)")
+        if n_rows and first_row + n_rows > len(self.row_dual):
+            raise ValueError(
+                f"Solution.dual: constraint {name!r} has rows {first_row}..{first_row + n_rows - 1} "
+                f"but row_dual has {len(self.row_dual)} values"
+            )
+        values = self.row_dual[first_row : first_row + n_rows] if n_rows else []
+        return _index_with_values(over, "dual", values)
+
+    def reduced_cost(self, var_name: str) -> pl.DataFrame:
+        """Reduced costs of a variable: ``(*dims, reduced_cost)``, in the row
+        order of :meth:`value`; a scalar variable gives ``(reduced_cost,)``.
+
+        The values are the current :attr:`col_dual` (any scaling still in
+        it), copied.  HiGHS gives zeros for a model with integer variables.
+
+        Raises :class:`KeyError` for an unknown variable,
+        :class:`RuntimeError` when the solution has no reduced costs, and
+        :class:`ValueError` when a dim is named ``reduced_cost`` or
+        :attr:`col_dual` is too short for the variable's columns.
+        """
+        self._require_frames("reduced_cost")
+        v = self._vars[var_name]
+        ids = v.frame["col_id"].to_numpy()
+        col_dual = self.col_dual
+        stand_in = self._col_dual_stand_in
+        no_values = col_dual is None or len(col_dual) == 0
+        if ids.size and (no_values or (stand_in is not None and col_dual is stand_in)):
+            raise RuntimeError("Solution.reduced_cost: the solution has no reduced costs")
+        if ids.size and int(ids.max()) >= len(col_dual):
+            raise ValueError(
+                f"Solution.reduced_cost: variable {var_name!r} has column {int(ids.max())} "
+                f"but col_dual has {len(col_dual)} values"
+            )
+        index = v.frame.select(v.dims) if v.dims else None
+        return _index_with_values(index, "reduced_cost", col_dual[ids] if ids.size else [])
+
     def constraint_dual(self, name: str) -> pl.DataFrame:
-        """Per-row dual values for a named constraint.  Returns a frame
-        ``(over_dims..., dual)`` if the constraint had ``over=`` rows,
-        else a single-row scalar frame ``(dual,)``."""
+        """Per-row dual values for a named constraint, found by row name.
+
+        Returns ``(key, dual)`` if the constraint had ``over=`` rows, where
+        ``key`` is the comma-joined index values as one string, else a
+        single-row scalar frame ``(dual,)``.  :meth:`dual` gives the index
+        as columns and does not scan the row names.
+        """
         # Walk row_names: each entry is "name[<key>]" or just "name" for
         # scalar.  Match leading prefix.
         prefix = f"{name}["
@@ -8624,6 +8928,12 @@ def _warm_pre_run_ranges(p: Problem, m: Any, opts: Mapping[str, Any] | None) -> 
     return ranges
 
 
+_UNKNOWN_LABELS = (
+    "a cell of its term does not tell which value of the Param it has (a Sum took away one of the Param's "
+    "dims, or a Lag took the value from a step that the row does not tell)"
+)
+
+
 class WarmProblem:
     """Warm-update wrapper around a :class:`Problem`.
 
@@ -8689,13 +8999,14 @@ class WarmProblem:
         self._row_names: list[str] | None = None
         # base_row / row_count / over / axis_cols per cstr name
         self._cstr_meta: dict[str, dict] = {}
+        # ``Problem.cstr_index()`` of the build, for :meth:`Solution.dual`
+        self._cstr_index: list[tuple[str, pl.DataFrame | None]] = []
         # cstr_name → ndarray of original RHS values (so update_rhs can
         # rebroadcast onto the original axis correctly)
         # var_name → ndarray of col_ids in declaration order
         self._var_cols: dict[str, np.ndarray] = {}
         # caches populated lazily on first update_obj_coef
         self._var_cols_i32: dict[str, np.ndarray] = {}
-        self._obj_coef_cache: dict = {}
         # Param-tracked auto-update bookkeeping.
         # ``_mutable_params`` is the set of Param names declared mutable
         # via :meth:`declare_mutable` BEFORE the first solve().  Tracking
@@ -8719,6 +9030,9 @@ class WarmProblem:
         #                                multiplies or divides by the
         #                                ratio)
         self._param_cells: dict[str, dict] = {}
+        # Declared Params that some matrix cell depends on in a way that
+        # :meth:`update_param` cannot follow, with the reason it gives.
+        self._untracked_params: dict[str, str] = {}
         # Output-flag preference set via :meth:`set_output_flag` BEFORE the
         # first solve().  ``None`` means "leave HiGHS at its default"; once
         # the handle is built the flag is applied immediately and this
@@ -8963,20 +9277,9 @@ class WarmProblem:
                 # row-identical to the var frame's dim columns (in the
                 # var's order), so we can grab values directly.
                 pf = new_param.frame
-                cache_key = ("_obj_inplace", var_name, new_param.dims)
-                inplace = self._obj_coef_cache.get(cache_key)
-                if inplace is None:
-                    if (
-                        pf.height == col_frame.height
-                        and len(on) == len(v.dims)
-                        and set(on) == set(v.dims)
-                    ):
-                        a = pf.select(*v.dims).to_numpy()
-                        b = col_frame.select(*v.dims).to_numpy()
-                        inplace = bool(a.shape == b.shape and (a == b).all())
-                    else:
-                        inplace = False
-                    self._obj_coef_cache[cache_key] = inplace
+                # Compared on every call: the labels of this Param say nothing
+                # about those of the next one.
+                inplace = set(on) == set(v.dims) and _same_labels(pf, col_frame, on)
                 if inplace:
                     cost = pf["value"].to_numpy().astype(np.float64, copy=False)
                 else:
@@ -9675,13 +9978,20 @@ class WarmProblem:
           Param to the objective, to row bounds (RHS) or to column bounds
           are NOT updated, nor are cells reached through an anonymous
           composite Param that carries no link to ``param_name``.  The
-          caller must ensure the Param reaches the LP only through tracked
-          cells; a Param with zero tracked cells is a silent no-op.
+          caller must ensure that the Param reaches the LP only through
+          the matrix.  When no cell of the matrix depends on it, nothing
+          happens.
         * Values are matched to the cells **by the Param's dim labels**
           (a join on the labels recorded at build); cells whose labels are
           missing from ``new_param`` get ``0.0``.  A Param whose labels
           shifted (e.g. a rolled time axis) is therefore misplaced, not
-          re-aligned by position.
+          re-aligned by position.  Inside a :func:`Lag` a cell gets the
+          value of the step it came from.
+        * Where a cell does not tell its label, because a :func:`Sum` took
+          away one of the Param's dims or a Lag looks at several steps,
+          this raises, and the LP stays as it is.  One case is known
+          still: when all old values were equal, a number (not a Param)
+          can replace them.
         * Values are in user space; the cached factors carry the Layer-2
           side vectors, and the small-value floor is judged on the
           user-space magnitude, as at build.
@@ -9694,10 +10004,14 @@ class WarmProblem:
                 f"call declare_mutable({param_name!r}) before the first "
                 f"solve(). Declared: {sorted(self._mutable_params)}"
             )
+        if param_name in self._untracked_params:
+            raise ValueError(
+                f"update_param({param_name!r}): {self._untracked_params[param_name]}.  Rebuild the Problem "
+                "with the new values instead."
+            )
         cells = self._param_cells.get(param_name)
         if cells is None or cells["rows"].size == 0:
-            # Param was tracked but never reached an LP cell (e.g. its
-            # term was dropped by Sum aggregating away its dims).
+            # No cell of the matrix depends on the Param.
             return
 
         rows = cells["rows"]
@@ -9721,6 +10035,11 @@ class WarmProblem:
         if isinstance(new_param, (int, float)):
             new_vals = np.full(n, float(new_param), dtype=np.float64)
         elif isinstance(new_param, Param):
+            if cells["labels_unknown"]:
+                raise ValueError(
+                    f"update_param({param_name!r}): {_UNKNOWN_LABELS}.  All its old values were equal, so a "
+                    "single number can replace them.  Rebuild the Problem with the new values instead."
+                )
             sig = cells["dim_signature"]
             if tuple(new_param.dims) != sig:
                 raise ValueError(
@@ -10034,6 +10353,7 @@ class WarmProblem:
             highs_name_passer=self._solution_name_passer(),
             obj_offset=self._obj_offset,
             objective_scale=self._p._obj_scale,
+            constraints=self._cstr_index,
         )
 
     def solve_with_fallback(self, fallback_options: dict) -> tuple[Solution, str]:
@@ -10112,10 +10432,8 @@ class WarmProblem:
         """Compute a length-row_count RHS vector aligned to the constraint's
         original ``over`` axis order.
 
-        ``meta`` is the WarmProblem._cstr_meta entry; we read ``over``,
-        ``row_count`` and (lazily) cache a per-Param-dim-set lookup index
-        so subsequent calls with the same dim signature avoid the polars
-        join.
+        ``meta`` is the WarmProblem._cstr_meta entry; we read ``over`` and
+        ``row_count``.
         """
         over: pl.DataFrame | None = meta["over"]
         row_count: int = meta["row_count"]
@@ -10146,26 +10464,10 @@ class WarmProblem:
             # values.  Detect that and skip the join entirely.
             on = list(new_param.dims)
             param_frame = new_param.frame
-            if (
-                param_frame.height == row_count
-                and len(on) == len(over.columns)
-                and set(on) == set(over.columns)
-            ):
-                # Cheap structural check: are the dim columns row-equal?
-                # We hash the comparison once per (cstr, param_dims) and
-                # cache the result.
-                cache_key = ("_rhs_inplace_id", new_param.dims, id(over))
-                inplace = meta.get(cache_key)
-                if inplace is None:
-                    # Reorder param frame to over column order, then check
-                    # row-by-row equality.  np.array_equal on numpy views
-                    # is the fast path.
-                    pf = param_frame.select(*over.columns).to_numpy()
-                    of = over.select(*over.columns).to_numpy()
-                    inplace = bool(pf.shape == of.shape and (pf == of).all())
-                    meta[cache_key] = inplace
-                if inplace:
-                    return param_frame["value"].to_numpy().astype(np.float64, copy=False)
+            # Compared on every call: the labels of this Param say nothing
+            # about those of the next one.
+            if set(on) == set(over.columns) and _same_labels(param_frame, over, on):
+                return param_frame["value"].to_numpy().astype(np.float64, copy=False)
             # Fallback — join on dims; left-join preserves over-frame
             # order so the resulting "value" column is row-aligned.
             over_a, pf_a = _align_enum_join_keys(over, param_frame, on)
@@ -10271,6 +10573,28 @@ class WarmProblem:
         _rf = p._layer2_row_factor
         _cf = p._layer2_col_factor
         track_acc: dict[str, list[dict]] = {}
+        self._cstr_index = p.cstr_index()
+
+        def track_common_value(source, direction, rows, cols, coefs) -> None:
+            """Track cells whose labels of the Param are not known.  With one value under all labels each
+            coefficient is that value times (or 1 / value times) a known factor, enough for a scalar update."""
+            frame = source.frame
+            values = [] if frame is None else frame["value"].unique().to_list()
+            old = float(values[0]) if len(values) == 1 and values[0] is not None else 0.0
+            if old == 0.0 or not np.isfinite(old):
+                self._untracked_params[source.name] = _UNKNOWN_LABELS
+                return
+            track_acc.setdefault(source.name, []).append(
+                dict(
+                    rows=rows.copy(),
+                    cols=cols.copy(),
+                    dim_keys=None,
+                    factor=coefs / old if direction == 1 else coefs * old,
+                    direction=np.full(coefs.size, direction, dtype=np.int8),
+                    dim_signature=tuple(getattr(source, "param_dims", source.dims)),
+                )
+            )
+
         next_row = 0
         if _sp_on:
             _sp_emit(
@@ -10588,12 +10912,22 @@ class WarmProblem:
                     term_dims = tuple(term.dims)
                     for pobj, pdir in tracked_sources:
                         pname = pobj.name
+                        if isinstance(pobj, _SummedSource):
+                            track_common_value(pobj, pdir, abs_rows, cids, coefs)
+                            continue
                         pdims = pobj.dims
                         missing_d = [d for d in pdims if d not in term_dims]
                         if missing_d:
+                            track_common_value(pobj, pdir, abs_rows, cids, coefs)
                             continue
                         if pdims:
-                            keys_df = j.select(*pdims)
+                            if isinstance(pobj, _LaggedSource):
+                                keys_df = pobj.keys_of(j)
+                                if keys_df is None:
+                                    track_common_value(pobj, pdir, abs_rows, cids, coefs)
+                                    continue
+                            else:
+                                keys_df = j.select(*pdims)
                             _kd_lhs = keys_df.with_row_index("__ridx")
                             _pdims_on = list(pdims)
                             _kd_lhs, _pf_rhs = _align_enum_join_keys(_kd_lhs, pobj.frame, _pdims_on)
@@ -10617,6 +10951,7 @@ class WarmProblem:
                                     factor=factor,
                                     direction=np.full(coefs.size, pdir, dtype=np.int8),
                                     dim_signature=tuple(pdims),
+                                    key_types=dict(pobj.frame.select(*pdims).schema),
                                 )
                             )
                         else:
@@ -10639,11 +10974,20 @@ class WarmProblem:
                                 )
                             )
                 else:
-                    # Scalar (collapsed) tracked terms are emitted into
-                    # the matrix but ``update_param`` can't key off them
-                    # (no dim columns); mirror the pre-B3 behaviour and
-                    # skip _param_cells registration.
-                    continue
+                    # A term without dims stands in every row of the family.
+                    j = _collect_streaming(term.lazy.select("col_id", "coef"))
+                    if j.height == 0:
+                        continue
+                    cids = np.tile(j["col_id"].to_numpy().astype(np.int64), row_count)
+                    coefs = np.tile(j["coef"].to_numpy().astype(np.float64), row_count)
+                    abs_rows = base_row + np.repeat(np.arange(row_count, dtype=np.int64), j.height)
+                    _fam_tracked_rows += int(coefs.size)
+                    if _rf is not None:
+                        coefs = coefs * _rf[abs_rows]
+                    if _cf is not None:
+                        coefs = coefs * _cf[cids]
+                    for pobj, pdir in tracked_sources:
+                        track_common_value(pobj, pdir, abs_rows, cids, coefs)
 
             # Per-family checkpoint — only fires for families that
             # actually accumulated tracked rows.  Keeps stderr volume
@@ -10678,13 +11022,19 @@ class WarmProblem:
             sig = chunks[0]["dim_signature"]
             same_sig = all(c["dim_signature"] == sig for c in chunks)
             if not same_sig:
+                self._untracked_params[pname] = "several Params have this name, with other dims"
                 continue
             rows = np.concatenate([c["rows"] for c in chunks])
             cols = np.concatenate([c["cols"] for c in chunks])
             factor = np.concatenate([c["factor"] for c in chunks])
             direction = np.concatenate([c["direction"] for c in chunks])
-            if sig:
-                dim_keys = pl.concat([c["dim_keys"] for c in chunks])
+            labels_unknown = bool(sig) and any(c["dim_keys"] is None for c in chunks)
+            if sig and not labels_unknown:
+                keys = [c["dim_keys"] for c in chunks]
+                if any(k.schema != keys[0].schema for k in keys):
+                    # String in one term, Enum in another: take the Param's own types.
+                    keys = [k.cast(chunks[0]["key_types"], strict=False) for k in keys]
+                dim_keys = pl.concat(keys)
             else:
                 dim_keys = None
             self._param_cells[pname] = dict(
@@ -10694,6 +11044,7 @@ class WarmProblem:
                 direction=direction,
                 dim_signature=sig,
                 dim_keys=dim_keys,
+                labels_unknown=labels_unknown,
             )
 
         if _sp_on:
@@ -10935,11 +11286,13 @@ class WarmProblem:
         # WarmProblem never calls ``_release_python_lp_inputs`` (the
         # save_memory cold path), so without this the recipe ratchets dense
         # Params up across rolls until OOM.
-        for t in p._obj_terms:
+        # A ``_SummedSource`` holds a summed-out Param in the same way.
+        terms = [*p._obj_terms, *(t for _n, proto, _o in p._cstrs for t in proto.expr.terms)]
+        for t in terms:
             t.sum_block_meta = None
-        for _name, _proto, _over in p._cstrs:
-            for t in _proto.expr.terms:
-                t.sum_block_meta = None
+            for source, _direction in t.param_sources or ():
+                if isinstance(source, _SummedSource):
+                    source.release()
 
         if _sp_on:
             _sp_emit("initial_build_exit", n_cols=int(n_cols), n_rows=int(n_rows))

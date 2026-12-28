@@ -217,7 +217,7 @@ def test_fastpath_skips_blockcoo_and_prunedown(sparse):
     cw._lhs_prune_down_collect = wrap_prune
     eng._build_block_coo_plan_joined = wrap_joined
     try:
-        # spec / dense_param_vectors are irrelevant once the gate fires; the
+        # spec / dense_param_frames are irrelevant once the gate fires; the
         # production hoist passes spec=None for the collapse-all objective.
         cid, _coef = _column_whole_product(seed, recipe, None, None)
     finally:

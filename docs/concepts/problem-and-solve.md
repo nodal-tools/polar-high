@@ -65,10 +65,15 @@ sol.optimal              # bool
 sol.obj                  # float — objective value (with the add_obj_constant constant)
 sol.value("v")             # polars frame: (*dims, value)
 sol.value_wide("v", …)    # wide-form frame for time-indexed vars
-sol.constraint_dual("balance")   # polars frame: (key, dual)
-sol.col_dual             # numpy array of reduced costs
+sol.dual("balance")        # polars frame: (*over_columns, dual)
+sol.reduced_cost("v")      # polars frame: (*dims, reduced_cost)
 sol.highs                # the live highspy.Highs instance — for advanced use
 ```
+
+A `Solution` you keep only for its numbers can drop the index frames of
+the variables and constraints with `sol.release_frames()`. `obj`,
+`col_value`, `row_dual` and `highs` stay; `value`, `reduced_cost` and
+`dual` raise a `RuntimeError` afterwards.
 
 Numerics: HiGHS's optimality status is reported on `sol.optimal`.
 For non-optimal terminations, inspect `sol.highs.getModelStatus()`

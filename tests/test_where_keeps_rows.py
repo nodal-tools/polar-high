@@ -16,12 +16,11 @@ from __future__ import annotations
 import random
 
 import expr_oracle as oracle
-import numpy as np
 import polars as pl
 import pytest
+from lp_builds import BUILDS, canonical, of_highs
 
 from polar_high import Param, Problem, Sum, WarmProblem, Where, engine
-from polar_high.autoscale._coef_walk import CoefWalkRecipe, Reducer, bounded_coefficient_walk
 
 ND = [("n1", "d1"), ("n1", "d2"), ("n2", "d1"), ("n2", "d2")]
 NDT = [(n, d, t) for n, d in ND for t in ("t1", "t2")]
@@ -63,77 +62,6 @@ def _named(cells: dict) -> dict:
     """``{(row label, column label): value}`` of ``{(row, column): value}``."""
     return {("/".join(NDT[r]), "/".join(ND[c])): v for (r, c), v in cells.items() if v != 0.0}
 
-
-def _compressed(ptr, idx, val) -> dict:
-    major = np.repeat(np.arange(len(ptr) - 1), np.diff(ptr))
-    out: dict = {}
-    for i, j, x in zip(idx, major, val):
-        out[(int(i), int(j))] = out.get((int(i), int(j)), 0.0) + float(x)
-    return out
-
-
-def _of_highs(h) -> dict:
-    a = h.getLp().a_matrix_
-    cells = _compressed(a.start_, a.index_, a.value_)
-    return {(r, c): v for (c, r), v in cells.items()} if "Row" in str(a.format_) else cells
-
-
-def _canonical(pb) -> dict:
-    m = pb.canonicalise()
-    return _compressed(m.col_ptr, m.row_idx, m.val)
-
-
-def _solve(**kw):
-    quiet = {"output_flag": False}
-    return lambda pb: _of_highs(pb.solve(keep_solver=True, options=quiet, **kw).highs)
-
-
-def _warm(pb) -> dict:
-    wp = WarmProblem(pb)
-    wp.solve(options={"output_flag": False})
-    return _of_highs(wp._h)
-
-
-class _Cells(Reducer):
-    def init(self):
-        self.cells = {}
-
-    def update(self, rid_arr, col_id_arr, coef_arr):
-        for r, c, v in zip(rid_arr, col_id_arr, coef_arr):
-            self.cells[(int(r), int(c))] = self.cells.get((int(r), int(c)), 0.0) + float(v)
-
-    def finalize(self):
-        return self.cells
-
-
-def _walk(pb) -> dict:
-    """The cells that the autoscale coefficient walk reads."""
-    out: dict = {}
-    ((_name, proto, over),) = pb._cstrs
-    for term in proto.expr.terms:
-        if not CoefWalkRecipe.is_buildable(term):
-            pytest.skip("not a term of the coefficient walk")
-        (cells,) = bounded_coefficient_walk(
-            over,
-            CoefWalkRecipe.from_term(term),
-            (None, 0, None),
-            [_Cells()],
-            batch_rows=3,
-            dense_axes=pb._dense_axes,
-        )
-        for k, v in cells.items():
-            out[k] = out.get(k, 0.0) + v
-    return out
-
-
-BUILDS = {
-    "canonical": _canonical,
-    "streaming": _solve(streaming=True),
-    "one_shot": _solve(streaming=False),
-    "save_memory": _solve(save_memory=True),
-    "warm": _warm,
-    "coef_walk": _walk,
-}
 
 SHAPES = {
     # One row of ONE: v(n1,d1) in (n1,d1,t1), 0.5 * 0.9.
@@ -256,12 +184,12 @@ def test_cells_in_a_written_mps(shape, tmp_path):
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
     h.readModel(str(tmp_path / "m.mps"))
-    assert _named(_of_highs(h)) == pytest.approx(want)
+    assert _named(of_highs(h)) == pytest.approx(want)
 
 
 def test_term_on_the_right_side():
     """``0 <= Where(...) * k`` moves the term to the left with the opposite sign, in its one row."""
-    got = _named(_canonical(_problem(SHAPES["param_after"][0], side="rhs")))
+    got = _named(canonical(_problem(SHAPES["param_after"][0], side="rhs")))
     assert got == pytest.approx({("n1/d1/t1", "n1/d1"): -0.45})
 
 
@@ -273,7 +201,7 @@ def test_sum_over_a_dim_of_the_constraint(monkeypatch):
     over = _df("nd", [("n2", "d1")])
     pb.add_cstr("c", over=over, sense="<=", lhs_terms={"e": Sum(v * A, over="n")}, rhs_terms={})
     # Columns (n1,d1), (n1,d2), (n2,d1), (n2,d2).
-    assert _canonical(pb) == pytest.approx({(0, 0): 0.5, (0, 2): 4.0})
+    assert canonical(pb) == pytest.approx({(0, 0): 0.5, (0, 2): 4.0})
 
 
 def test_objective_term():
@@ -290,7 +218,7 @@ def test_update_param_of_a_warm_problem():
     wp.declare_mutable("k")
     wp.solve(options={"output_flag": False})
     wp.update_param("k", _p("ndt", {key: 2.0 if key[2] == "t1" else 3.0 for key in NDT}))
-    assert _named(_of_highs(wp._h)) == pytest.approx({("n1/d1/t1", "n1/d1"): 1.0})
+    assert _named(of_highs(wp._h)) == pytest.approx({("n1/d1/t1", "n1/d1"): 1.0})
 
 
 def test_pushdown_stays_on(monkeypatch):
@@ -305,7 +233,7 @@ def test_pushdown_stays_on(monkeypatch):
         return plan
 
     monkeypatch.setattr(engine, "_build_lhs_pruned_plan", spy)
-    cells = _canonical(_problem(lambda v: Where(v * A, ONE) * T))
+    cells = canonical(_problem(lambda v: Where(v * A, ONE) * T))
     assert _named(cells) == pytest.approx({("n1/d1/t1", "n1/d1"): 1.5})
     assert len(plans) == 1
     assert "CROSS JOIN" not in plans[0]
@@ -358,7 +286,7 @@ def test_a_filter_does_not_retype_the_column(params):
     over = _t_enum(_df("ndt", NDT), "z")
     pb.add_cstr("c", over=over, sense="<=", lhs_terms={"e": term}, rhs_terms={"r": 1.0})
     want = {("n1/d1/t1", "n1/d1"): 0.5, ("n1/d2/t1", "n1/d2"): 0.5}
-    assert _named(_canonical(pb)) == pytest.approx(want)
+    assert _named(canonical(pb)) == pytest.approx(want)
 
 
 def test_a_later_param_widens_the_type_for_a_filter():
@@ -367,7 +295,7 @@ def test_a_later_param_widens_the_type_for_a_filter():
     first = _p("t", {("t1",): 3.0, ("t2",): 7.0})
     first = Param(("t",), _t_enum(first.frame))
     last = Param(("t",), _t_enum(T.frame, "x", "y"))
-    got = _canonical(
+    got = canonical(
         _problem(lambda v: Where(Where(v * A, _t_enum(N1_T, "x")) * first * last, _t_enum(T1, "y")))
     )
     assert _named(got) == pytest.approx({(f"n1/{d}/t1", f"n1/{d}"): 4.5 for d in ("d1", "d2")})
@@ -389,7 +317,7 @@ def _largest_join(monkeypatch, pb) -> tuple[dict, int]:
             return real_plan(*args, **kw)
 
     monkeypatch.setattr(engine, "_build_lhs_pruned_plan", plan)
-    cells = _canonical(pb)
+    cells = canonical(pb)
     assert joined
     return cells, max(lf.select(pl.len()).collect().item() for lf in joined)
 
@@ -418,11 +346,11 @@ def test_repeated_rows_in_a_frame(pushdown):
     """(n1,t1) twice in a frame that adds t: the coefficient counts twice, 2 * 0.5 * 3.  In a frame that
     only filters it counts once."""
     twice = _df("nt", [("n1", "t1"), ("n1", "t1"), ("n1", "t2")])
-    got = _canonical(_problem(lambda v: Where(v * A, twice) * T))
+    got = canonical(_problem(lambda v: Where(v * A, twice) * T))
     assert _named(got) == pytest.approx(
         {(f"n1/{d}/{t}", f"n1/{d}"): x for d in ("d1", "d2") for t, x in (("t1", 3.0), ("t2", 3.5))}
     )
-    got = _canonical(_problem(lambda v: Where(v * A, _df("nd", [("n1", "d1"), ("n1", "d1")]))))
+    got = canonical(_problem(lambda v: Where(v * A, _df("nd", [("n1", "d1"), ("n1", "d1")]))))
     assert _named(got) == pytest.approx({(f"n1/d1/{t}", "n1/d1"): 0.5 for t in ("t1", "t2")})
 
 
@@ -431,7 +359,7 @@ def test_filter_with_other_enum_categories_is_an_error(pushdown):
     first = N1_T.with_columns(pl.col("t").cast(pl.Enum(["t1", "t2"])))
     second = pl.DataFrame({"t": ["t1"]}, schema={"t": pl.Enum(["t1", "t3"])})
     with pytest.raises(ValueError, match="cannot align Enum dtypes on join key 't'"):
-        _canonical(_problem(lambda v: Where(Where(v * A * A, first), second)))
+        canonical(_problem(lambda v: Where(Where(v * A * A, first), second)))
 
 
 @pytest.mark.parametrize("dense", [False, True], ids=["plain", "dense_axes"])
@@ -459,7 +387,7 @@ def test_random_expressions(pushdown, dense):
             lhs_terms={"e": term},
             rhs_terms={"r": 100.0},
         )
-        got = {k: v for k, v in _canonical(pb).items() if abs(v) > 1e-9}
+        got = {k: v for k, v in canonical(pb).items() if abs(v) > 1e-9}
         if got != pytest.approx(want, rel=1e-9):
             wrong.append((seed, prog))
     assert not wrong, f"{len(wrong)} expressions, the first: {wrong[0]}"
@@ -483,7 +411,7 @@ def test_random_enums_that_do_not_nest(monkeypatch):
                 term = oracle.build(prog, oracle.add_vars(pb, data), rng, apart=True)
                 rows = oracle._frame(oracle.DIMS, over, rng, ordered=True, apart=True)
                 pb.add_cstr("c", over=rows, sense="<=", lhs_terms={"e": term}, rhs_terms={"r": 1.0})
-                got = {k: v for k, v in _canonical(pb).items() if abs(v) > 1e-9}
+                got = {k: v for k, v in canonical(pb).items() if abs(v) > 1e-9}
             except ValueError as exc:
                 assert "cannot align Enum" in str(exc)
                 cells.append(None)
