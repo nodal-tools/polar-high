@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!--changelog-start-->
 
-## [Unreleased]
+## [3.16.2] — 2026-12-28
 
 ### Fixed
 
@@ -32,12 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shares no column with the expression (a lost filter or a
   `ColumnNotFoundError`), and counted a term once for every repeated row of
   a frame that only filters.  It gives the rows of the default path now.
-- **`Where` with Enum columns whose categories do not nest** (neither has all
-  categories of the other) stops with the `ValueError` that names the column:
-  the frame that adds a dim against a later filter on it, and a frame against
-  the constraint.  In a term with two or more Params such a frame was ignored
-  before, so the model was built without it.  Enums that each nest in the
-  term's own column are fine, also when they do not nest in each other.
+- **A model that was built before can stop with an error now: `Where` with
+  Enum columns whose categories do not nest** (neither has all categories of
+  the other).  In a term with two or more Params such a frame could be
+  ignored, so the model was built without it.  Now the `ValueError` that
+  names the column is raised, for the frame that adds a dim against a later
+  filter on it, and for a frame against the constraint.  To solve it, cast
+  the columns to one Enum that has all the categories.  Enums that each nest
+  in the term's own column are fine, also when they do not nest in each other.
 - The coefficient ranges that autoscaling reads had the same faults, and
   counted a term in too many rows when a Param added a dim to it.
 
