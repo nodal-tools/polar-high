@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The coefficient ranges that autoscaling reads had the same faults, and
   counted a term in too many rows when a Param added a dim to it.
 
+### Known issues
+
+- **With highspy 1.16.1 the HiGHS option `objective_bound` has no effect in
+  MIP solves**: HiGHS itself resets it.  Use another version of highspy if
+  you set this option; 1.15.1 and 1.16.0 obey it.
+
 ## [3.16.1] — 2026-11-22
 
 ### Fixed

@@ -34,7 +34,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest", "psutil"]
+# highspy 1.16.1 ignores the option ``objective_bound`` in MIP solves (it
+# resets it to inf); 1.15.1 and 1.16.0 obey it, and the tests check it.  Drop
+# the exclusion when a later release obeys the option again.
+test = ["pytest", "psutil", "highspy!=1.16.1"]
 lint = ["ruff>=0.6"]
 docs = [
     "mkdocs-material",
