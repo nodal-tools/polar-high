@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!--changelog-start-->
 
+## [3.16.2] — 2026-12-28
+
+### Fixed
+
+- **A wrong LP without an error: a `Where` could lose its row filter.**  All
+  versions since 2.4.0.  The term then stood in rows (or for columns) that
+  the filter excludes.  Affected expressions:
+  - **`Where(expr, frame) * param` or `/ param`**, when `frame` adds a dim and
+    `param` has that dim, in a term with two or more Params in all (before
+    or after the `Where`; `Param.scalar` counts).  The term stood in every row
+    that the Params have.  When `frame` added a further dim that no Param
+    has, the build stopped with a `ColumnNotFoundError`.
+  - **`Where(Where(expr, frame), filter)`**, when `filter` is on a dim that
+    `frame` added: `filter` was lost for that dim in a term with two or more
+    Params, and with `dense_axes` also after a `Sum`.  Otherwise the build
+    stopped with a `ColumnNotFoundError`.
+  - **`Sum(expr, over, where=filter)`** of a term with a Param, with
+    `dense_axes` declared: `filter` was lost.
+- **A wrong LP without an error: `Sum(expr, over="n")` in a constraint that
+  has the dim `n` itself**, with `dense_axes` declared: the columns of every
+  `n` that the constraint has no row for were missing.  Since 2.4.0.
+- **`POLAR_HIGH_DISABLE_WHERE_PUSHDOWN=1`** did not join a `Where` frame that
+  shares no column with the expression (a lost filter or a
+  `ColumnNotFoundError`), and counted a term once for every repeated row of
+  a frame that only filters.  It gives the rows of the default path now.
+- **A model that was built before can stop with an error now: `Where` with
+  Enum columns whose categories do not nest** (neither has all categories of
+  the other).  In a term with two or more Params such a frame could be
+  ignored, so the model was built without it.  Now the `ValueError` that
+  names the column is raised, for the frame that adds a dim against a later
+  filter on it, and for a frame against the constraint.  To solve it, cast
+  the columns to one Enum that has all the categories.  Enums that each nest
+  in the term's own column are fine, also when they do not nest in each other.
+- The coefficient ranges that autoscaling reads had the same faults, and
+  counted a term in too many rows when a Param added a dim to it.
+
+### Known issues
+
+- **With highspy 1.16.1 the HiGHS option `objective_bound` has no effect in
+  MIP solves**: HiGHS itself resets it.  Use another version of highspy if
+  you set this option; 1.15.1 and 1.16.0 obey it.
+
 ## [3.16.1] — 2026-11-22
 
 ### Fixed

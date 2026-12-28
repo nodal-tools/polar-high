@@ -250,6 +250,7 @@ class _DuckTerm:
         self.coef_scalar = 1.0
         self.where_frames = None
         self.where_map_frames = None
+        self.baked_map_frames = None
         self.dims = ("d",)
         # ``term.lazy`` carries ``(*dims, col_id, coef)`` so the meta-branch
         # ``from_term`` (which captures it as ``reduced_lazy``) builds cleanly.

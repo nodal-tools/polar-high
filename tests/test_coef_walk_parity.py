@@ -1339,8 +1339,8 @@ def _ref_minmax_map_after_sum(term, over, p_to_n, scale):
 def test_map_where_after_sum_parity(recwarn):
     """A MAP-EFFECT ``Where`` AFTER a ``Sum`` introduces a new dim (``n``)
     via a mapping frame (the ``nodeBalance`` shape).  The walk routes the
-    forwarded recipe through the reduced-lazy fallback, which must bake the
-    deferred map to materialise ``n`` before the ``_rid`` join.
+    forwarded recipe through the reduced-lazy fallback, whose plan must have
+    the deferred map baked, so ``n`` is there for the ``_rid`` join.
 
     Min/max is order-independent (:class:`MinMaxAbsReducer`), so the
     reduced-lazy fallback reproduces the deferred-map support EXACTLY — we
@@ -1349,13 +1349,15 @@ def test_map_where_after_sum_parity(recwarn):
     exercised and correct at every batch size, with NO warning or crash."""
     prob, term, over, p_to_n = _build_map_where_after_sum()
     # D1: the map-after-Sum term routes to the WALK with the recipe present
-    # and the introduced dim DEFERRED (not physically in the reduced lazy).
+    # and the introduced dim DEFERRED on the term; the recipe's reduced plan
+    # has it baked.
     recipe = CoefWalkRecipe.from_term(term)
     assert recipe.sum_block_meta is not None
     assert recipe.var_source is not None
     assert recipe.sum_block_meta.where_map_frames is not None
     assert "n" in recipe.reduced_dims
-    assert "n" not in recipe.reduced_lazy.collect_schema().names()
+    assert "n" not in term.lazy.collect_schema().names()
+    assert "n" in recipe.reduced_lazy.collect_schema().names()
 
     rf, cf = _side_vectors(over.height, prob._next_col)
     scale = (rf, 0, cf)

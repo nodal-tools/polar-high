@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "polar-high"
-version = "3.16.1"
+version = "3.16.2"
 description = "Python library for building indexed linear and mixed-integer programs in polars; assembles into HiGHS, exportable as MPS."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -34,7 +34,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest", "psutil"]
+# highspy 1.16.1 ignores the option ``objective_bound`` in MIP solves (it
+# resets it to inf); 1.15.1 and 1.16.0 obey it, and the tests check it.  Drop
+# the exclusion when a later release obeys the option again.
+test = ["pytest", "psutil", "highspy!=1.16.1"]
 lint = ["ruff>=0.6"]
 docs = [
     "mkdocs-material",

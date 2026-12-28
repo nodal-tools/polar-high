@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -1035,8 +1035,27 @@ def _composite_key_sources(
         return [_apply_where_frames(use_lazy.select(shared), shared, t.where_frames)]
     sources = [t.var_source.frame.lazy()]
     sources.extend(t.where_frames or ())
-    sources.extend(mf for mf, _extras in (t.where_map_frames or ()))
+    sources.extend(mf for mf, _extras in (_rebuild_map_frames(t) or ()))
     return sources
+
+
+def _semi_join_labels(
+    lazy: pl.LazyFrame, other: pl.LazyFrame, on: list[str], schema: pl.Schema | None = None
+) -> pl.LazyFrame:
+    """``lazy`` without the rows whose labels on ``on`` are not in ``other``: a bound that saves work, for
+    rows that a later join drops anyway.
+
+    The keys are cast to the types of ``lazy`` (a label its type does not have becomes null and matches
+    nothing), never the other way.  So the bound cannot fail where the join itself does not, for example
+    on Enums that nest in the type the join gives them but not in each other, and it leaves the types that
+    the later joins meet as they were."""
+    schema = lazy.collect_schema() if schema is None else schema
+    keys = other.select(on).unique()
+    key_schema = keys.collect_schema()
+    casts = [pl.col(c).cast(schema[c], strict=False) for c in on if key_schema[c] != schema[c]]
+    if casts:
+        keys = keys.with_columns(*casts)
+    return lazy.join(keys, on=on, how="semi", maintain_order="left")
 
 
 def _prune_composite_lazy(
@@ -1072,15 +1091,7 @@ def _prune_composite_lazy(
                 continue
             if leaf_schema is None:
                 leaf_schema = a.collect_schema()
-            keys = src.select(k).unique()
-            casts = [
-                pl.col(c).cast(leaf_schema[c], strict=False)
-                for c in k
-                if src_schema[c] != leaf_schema[c]
-            ]
-            if casts:
-                keys = keys.with_columns(*casts)
-            out = out.join(keys, on=k, how="semi", maintain_order="left")
+            out = _semi_join_labels(out, src, k, leaf_schema)
         return out
     if kind in ("mul", "div"):
         left = _prune_composite_lazy(a, key_sources, key_cols)
@@ -1185,10 +1196,90 @@ def _apply_where_map_frames(
     return lazy, tuple(current_dims)
 
 
+def _check_filter_types(
+    lazy: pl.LazyFrame, dims: tuple[str, ...] | list[str], where_frames: Iterable[pl.LazyFrame]
+) -> None:
+    """Raise the ``ValueError`` of :func:`_align_enum_join_keys` for a filter whose Enum neither holds nor
+    is held by the Enum of the term's column."""
+    for wf in where_frames:
+        _align_enum_join_keys(lazy, wf, [d for d in wf.collect_schema().names() if d in dims])
+
+
+def _filter_in_chain(
+    acc: pl.LazyFrame, dims: list[str], where_frames: tuple[pl.LazyFrame, ...]
+) -> pl.LazyFrame:
+    """:func:`_apply_where_frames` in the middle of a rebuild.  A later Param can still give a column a
+    wider Enum, so a filter that does not align yet filters by label; the types are checked at the end of
+    the chain."""
+    for wf in where_frames:
+        try:
+            acc = _apply_where_frames(acc, dims, (wf,))
+        except ValueError:
+            acc = _semi_join_labels(acc, wf, [d for d in wf.collect_schema().names() if d in dims])
+    return acc
+
+
+def _filter_added_dims(
+    lazy: pl.LazyFrame,
+    dims: tuple[str, ...] | list[str],
+    where_frames: list[pl.LazyFrame],
+    check: bool = True,
+) -> pl.LazyFrame:
+    """Apply the pure filters that had to wait for a map frame to add their dim.
+
+    Such a filter leaves the label types alone: with the filter's type, a column could fail to align with
+    the next filter or with the constraint, although each of them nests in the type it had.  A filter that
+    does not nest with the column itself is an error, as in :func:`_apply_where_frames`; ``check=False``
+    leaves that to a later :func:`_check_filter_types`."""
+    if check:
+        _check_filter_types(lazy, dims, where_frames)
+    for wf in where_frames:
+        shared = [d for d in wf.collect_schema().names() if d in dims]
+        if shared:
+            lazy = _semi_join_labels(lazy, wf, shared)
+    return lazy
+
+
+def _apply_deferred_wheres(
+    lazy: pl.LazyFrame,
+    dims: tuple[str, ...] | list[str],
+    where_frames: tuple[pl.LazyFrame, ...] | None,
+    where_map_frames: tuple[tuple[pl.LazyFrame, frozenset[str]], ...] | None,
+) -> tuple[pl.LazyFrame, tuple[str, ...]]:
+    """Bake all deferred :func:`Where` frames of a term into ``lazy``; returns ``(lazy, dims)``.
+
+    A pure filter may be on a dim that a map-effect frame adds
+    (``Where(Where(v, n_t), some_t)``), so the filters whose columns ``lazy``
+    has go first (they make the map join smaller) and the others after the
+    map frames.  Every consumer of a term's ``lazy`` goes through here."""
+    if where_map_frames is None:
+        return _apply_where_frames(lazy, dims, where_frames), tuple(dims)
+    have = set(lazy.collect_schema().names())
+    first, after = [], []
+    for wf in where_frames or ():
+        (first if have.issuperset(wf.collect_schema().names()) else after).append(wf)
+    lazy = _apply_where_frames(lazy, dims, tuple(first))
+    lazy, out_dims = _apply_where_map_frames(lazy, dims, where_map_frames)
+    return _filter_added_dims(lazy, out_dims, after), out_dims
+
+
+def _rebuild_map_frames(
+    t: _Term,
+) -> tuple[tuple[pl.LazyFrame, frozenset[str]], ...] | None:
+    """All map-effect frames of ``t`` in the order they were written: those its ``lazy`` already holds
+    and the pending ones.  A rebuild from ``var_source`` needs every one of them."""
+    return ((t.baked_map_frames or ()) + (t.where_map_frames or ())) or None
+
+
 def _bake_map_before_mul(
     t: _Term,
     factor_dims: tuple[str, ...],
-) -> tuple[pl.LazyFrame, tuple[str, ...], tuple[tuple[pl.LazyFrame, frozenset[str]], ...] | None]:
+) -> tuple[
+    pl.LazyFrame,
+    tuple[str, ...],
+    tuple[tuple[pl.LazyFrame, frozenset[str]], ...] | None,
+    tuple[tuple[pl.LazyFrame, frozenset[str]], ...] | None,
+]:
     """Decide whether a Param multiply must bake the term's pending
     map-effect Where frames before the join.
 
@@ -1201,17 +1292,85 @@ def _bake_map_before_mul(
     propagates through unchanged (the win — the leaf-rebuild can still
     defer the map-join).
 
-    Returns ``(use_lazy, use_dims, out_where_map_frames)``.
+    Returns ``(use_lazy, use_dims, out_where_map_frames,
+    out_baked_map_frames)``.  A frame baked here leaves the pending frames
+    but stays in the term's recipe as a baked one: ``var_source`` survives
+    the multiply, and a rebuild from it has to join the frame again.
     """
     if t.where_map_frames is None:
-        return t.lazy, t.dims, None
+        return t.lazy, t.dims, None, t.baked_map_frames
     pending_extras: frozenset[str] = frozenset().union(
         *(extras for (_, extras) in t.where_map_frames)
     )
     if pending_extras and (set(factor_dims) & pending_extras):
         baked_lazy, baked_dims = _apply_where_map_frames(t.lazy, t.dims, t.where_map_frames)
-        return baked_lazy, baked_dims, None
-    return t.lazy, t.dims, t.where_map_frames
+        return baked_lazy, baked_dims, None, _rebuild_map_frames(t)
+    return t.lazy, t.dims, t.where_map_frames, t.baked_map_frames
+
+
+def _join_map_frames(
+    acc: pl.LazyFrame,
+    acc_dims: list[str],
+    map_frames: tuple[tuple[pl.LazyFrame, frozenset[str]], ...],
+    where_frames: tuple[pl.LazyFrame, ...] | None,
+) -> tuple[pl.LazyFrame, list[str]]:
+    """Join ``map_frames`` onto the accumulator of :func:`_build_lhs_pruned_plan`, then apply the pure
+    filters on a dim they added (the accumulator's own dims are filtered already)."""
+    acc, dims = _apply_where_map_frames(acc, acc_dims, map_frames)
+    added = set(dims) - set(acc_dims)
+    late = [wf for wf in where_frames or () if added.intersection(wf.collect_schema().names())]
+    return _filter_added_dims(acc, dims, late, check=False), list(dims)
+
+
+def _keep_labels_of(
+    lazy: pl.LazyFrame,
+    dims: list[str] | tuple[str, ...],
+    map_frames: tuple[tuple[pl.LazyFrame, frozenset[str]], ...],
+    row_index_lf: pl.LazyFrame | None = None,
+    axis_cols: list[str] | tuple[str, ...] = (),
+) -> pl.LazyFrame:
+    """The rows of ``lazy`` whose labels are in the constraint's rows, when given, and in every map frame: a
+    semi-join with each on the dims in common."""
+    bounds = [] if row_index_lf is None else [(row_index_lf, list(axis_cols))]
+    bounds.extend((mf, mf.collect_schema().names()) for mf, _ in map_frames)
+    for other, names in bounds:
+        on = [d for d in dims if d in names]
+        if on:
+            lazy = _semi_join_labels(lazy, other, on)
+    return lazy
+
+
+def _widen_by_row_index(
+    acc: pl.LazyFrame,
+    acc_dims: list[str],
+    row_index_lf: pl.LazyFrame,
+    axis_cols: list[str],
+    map_frames: tuple[tuple[pl.LazyFrame, frozenset[str]], ...],
+    factor: Param,
+) -> pl.LazyFrame:
+    """Give the accumulator the dims that ``map_frames`` add, with only the labels that can reach a row of
+    the constraint: the constraint's own keys, narrowed to those that the frames and ``factor`` have.
+
+    Joined straight on, a frame that is wide in a new dim makes ``|Var| x |frame|`` rows of which a sparse
+    ``factor`` or constraint keeps a few.  The keys are distinct, so they change no multiplicity; the caller
+    joins the frames after this, on all their columns, which filters and repeats rows as the frames say."""
+    extras = [c for c in axis_cols if any(c in e for _, e in map_frames)]
+    if len(extras) < len(frozenset().union(*(e for _, e in map_frames))):
+        return acc  # a dim that the constraint does not have: nothing to narrow by
+    shared = [d for d in acc_dims if d in axis_cols]
+    cols = shared + extras
+    keys = _keep_labels_of(row_index_lf.select(cols).unique(), cols, map_frames)
+    on = [c for c in cols if c in factor.dims]
+    keys = _semi_join_labels(keys, factor.lazy, on)
+    # The accumulator keeps its types, and an added dim gets the type of its frame, as if the frame had
+    # been joined straight on.
+    types = {c: t for c, t in acc.collect_schema().items() if c in shared}
+    for mf, added in map_frames:
+        types |= {c: t for c, t in mf.collect_schema().items() if c in added}
+    keys = keys.with_columns(pl.col(c).cast(types[c], strict=False) for c in cols)
+    if shared:
+        return acc.join(keys, on=shared, how="inner")
+    return acc.join(keys, how="cross")
 
 
 def _build_lhs_pruned_plan(
@@ -1257,9 +1416,13 @@ def _build_lhs_pruned_plan(
     shared cols narrow the seed AND each per-atomic accumulator via
     semi-join (exactly like ``where_frames``); the dim-extending
     inner-join (which produces the extras columns) is applied via
-    :func:`_apply_where_map_frames` AFTER the chain rebuild, just before
+    :func:`_apply_where_map_frames` as late as it can be: with the first
+    Param that has one of the frame's extras (right after it when it has all
+    of them, else before it; both narrowed by the constraint, so that no
+    join has the size of Var times frame), otherwise AFTER the chain rebuild, just before
     the final row_index attach — at which point ``on`` may include the
-    extras columns (they are now present in the accumulator).
+    extras columns (they are now present in the accumulator).  A caller
+    passes all map frames of the term (:func:`_rebuild_map_frames`).
     """
     var_dims = list(var_source.dims)
     var_on = [d for d in var_dims if d in axis_cols]
@@ -1272,23 +1435,46 @@ def _build_lhs_pruned_plan(
     if where_frames is not None:
         # Apply any where_frames whose shared cols overlap the Var's
         # dims up front — narrows the seed before row_index pre-prune.
-        var_lf = _apply_where_frames(var_lf, var_dims, where_frames)
-    if _map_semi:
-        var_lf = _apply_where_frames(var_lf, var_dims, _map_semi)
+        var_lf = _filter_in_chain(var_lf, var_dims, where_frames)
+    for mf in _map_semi:
+        shared = [d for d in mf.collect_schema().names() if d in var_dims]
+        if shared:
+            var_lf = _semi_join_labels(var_lf, mf, shared)
     if var_on:
         # Pre-prune the Var.frame against the row_index key set so the
         # very first step is bounded by the constraint's row count.
-        ri_keys = row_index_lf.select(var_on).unique()
-        var_lf_a, ri_keys_a = _align_enum_join_keys(var_lf, ri_keys, var_on)
-        var_lf = var_lf_a.join(ri_keys_a, on=var_on, how="semi")
+        var_lf = _semi_join_labels(var_lf, row_index_lf, var_on)
     acc = var_lf.with_columns(coef=pl.lit(float(coef_scalar), dtype=pl.Float64)).select(
         *var_dims, "col_id", "coef"
     )
     acc_dims: list[str] = list(var_dims)
+    pending = tuple(where_map_frames or ())
     for atomic, direction in param_sources:
+        needed = [i for i, (_, extras) in enumerate(pending) if extras.intersection(atomic.dims)]
+        atomic_lf = atomic.lazy
+        frames_after: tuple[tuple[pl.LazyFrame, frozenset[str]], ...] = ()
+        if needed:
+            # The frames before a needed one may add a column it joins on.
+            k = needed[-1] + 1
+            frames, pending = pending[:k], pending[k:]
+            _map_semi = tuple(f for f, _ in pending)
+            if frozenset().union(*(e for _, e in frames)).issubset(atomic.dims) and (
+                set(acc_dims).intersection(atomic.dims)
+            ):
+                # The Param has all the added dims: join it first, only with
+                # rows that the frames and the constraint can keep, and the
+                # frames after it, then on all their columns.
+                atomic_lf = _keep_labels_of(atomic_lf, atomic.dims, frames, row_index_lf, axis_cols)
+                frames_after = frames
+                for mf, _ in frames:
+                    # The label types that joining the frames first would give.
+                    names = [d for d in mf.collect_schema().names() if d in acc_dims]
+                    acc, _ = _align_enum_join_keys(acc, mf, names)
+            else:
+                acc = _widen_by_row_index(acc, acc_dims, row_index_lf, axis_cols, frames, atomic)
+                acc, acc_dims = _join_map_frames(acc, acc_dims, frames, where_frames)
         shared = [d for d in acc_dims if d in atomic.dims]
         new_dims = list(dict.fromkeys(acc_dims + list(atomic.dims)))
-        atomic_lf = atomic.lazy
         if shared:
             # Pre-prune the atomic Param by the accumulator's key set —
             # mirror of the RHS prune-down's per-atomic semi-join so the
@@ -1321,22 +1507,26 @@ def _build_lhs_pruned_plan(
                 *new_dims, "col_id", "coef"
             )
         acc_dims = new_dims
+        if frames_after:
+            acc, acc_dims = _join_map_frames(acc, acc_dims, frames_after, where_frames)
         if where_frames is not None:
             # After each atomic step, narrow the accumulator by any
             # where_frames that now overlap with new acc_dims — mirror of
             # the row_index pre-prune so the chain stays bounded.
-            acc = _apply_where_frames(acc, acc_dims, where_frames)
-        if _map_semi:
+            acc = _filter_in_chain(acc, acc_dims, where_frames)
+        for mf in _map_semi:
             # Same per-atomic semi-join narrowing for the map-effect
             # frames — their dim-extending inner-join lands AFTER the
             # chain (below) so the extras columns appear at the leaf.
-            acc = _apply_where_frames(acc, acc_dims, _map_semi)
-    if where_map_frames is not None:
+            shared = [d for d in mf.collect_schema().names() if d in acc_dims]
+            if shared:
+                acc = _semi_join_labels(acc, mf, shared)
+    if pending:
         # Bake the map-effect inner-joins: produces the extras dim
         # columns and extends acc_dims with them, so the final attach's
         # ``on`` (which may now include extras) finds the columns.
-        acc, acc_dims_t = _apply_where_map_frames(acc, acc_dims, where_map_frames)
-        acc_dims = list(acc_dims_t)
+        acc, acc_dims = _join_map_frames(acc, acc_dims, pending, where_frames)
+    _check_filter_types(acc, acc_dims, where_frames or ())
     # Final attach to row_index: same shape as the unpruned path.
     rl_a, acc_a = _align_enum_join_keys(row_index_lf, acc, on)
     return rl_a.join(acc_a, on=on, how="inner")
@@ -2275,7 +2465,9 @@ def _build_sum_block_coo_relabel(
     # --- Step 1: bake pure-filter Where frames + pre-prune the Var seed by
     # the row_index key set (semi-join), exactly as _build_block_coo_plan.
     # Filtering preserves the seed's sort order (just narrows it).
-    var_on = [d for d in var_dims if d in axis_cols]
+    # Only dims the term still has: a reduced dim that the constraint has too
+    # says nothing about the rows a column stands in.
+    var_on = [d for d in var_dims if d in on]
     var_lf = var_source.frame.lazy()
     if meta.where_frames is not None:
         var_lf = _apply_where_frames(var_lf, var_dims, meta.where_frames)
@@ -2456,7 +2648,7 @@ def _build_sum_block_coo_plan(
        dense…)`` per the dense_axes contract — verified by the caller via
        :func:`_verify_dense_sorted`).  Carry ``col_id`` + the Var dims.
     2. **Bake ``meta.where_frames``** (deferred pure-filter, semi-join,
-       order-preserving) onto the seed.
+       order-preserving) onto the seed; one on a map dim after step 3.
     3. **Apply ``meta.where_map_frames``** via :func:`_apply_where_map_frames`
        to introduce the map dims (e.g. ``n``).  This is an inner-join that
        can reorder, so we re-establish a deterministic order in step 5.
@@ -2522,11 +2714,12 @@ def _build_sum_block_coo_plan(
     acc_lf = seed_df.lazy()
     acc_dims = list(var_dims)
 
-    # --- Step 2: bake deferred pure-filter Where frames (semi-join).
-    acc_lf = _apply_where_frames(acc_lf, acc_dims, meta.where_frames)
-
-    # --- Step 3: bake map-effect Where frames (inner-join, dim-extending).
-    acc_lf, acc_dims_t = _apply_where_map_frames(acc_lf, acc_dims, meta.where_map_frames)
+    # --- Steps 2 and 3: bake the deferred pure filters (semi-join) and the
+    # map-effect frames (inner-join, dim-extending); a filter on a dim that a
+    # map frame adds goes after it.
+    acc_lf, acc_dims_t = _apply_deferred_wheres(
+        acc_lf, acc_dims, meta.where_frames, meta.where_map_frames
+    )
     acc_dims = list(acc_dims_t)
 
     # --- Step 4: multiply the FULL Param chain in order.  Use a left-join
@@ -3036,8 +3229,12 @@ class SumBlockMeta:
       NOT survivor-filtered: block-COO needs every factor, including
       Params whose dims are summed out (e.g. ``p_unitsize`` over ``p``).
     * ``coef_scalar`` — the cumulative constant scalar folded into coef.
-    * ``where_frames`` — the pre-Sum deferred pure-filter frames.
-    * ``where_map_frames`` — the pre-Sum deferred map-effect frames.
+    * ``where_frames`` — the pre-Sum deferred pure-filter frames and the
+      Sum's own ``where=`` frame.
+    * ``where_map_frames`` — the pre-Sum deferred map-effect frames.  Not the
+      ones a Param multiply baked (``_Term.baked_map_frames``): the open dims
+      then miss that frame's dims, and :func:`_sum_block_coo_classify`
+      declines the recipe.
     * ``reduce_dims`` — the dims summed out (the Sum's ``over``).
     * ``keep`` — the post-Sum open dims (the returned term's dims).
 
@@ -3189,6 +3386,12 @@ class _Term:
     consumer-fallback.  Stored as a tuple of immutable
     ``(LazyFrame, frozenset)`` pairs.
 
+    ``baked_map_frames`` — the map-effect frames that ``lazy`` already
+    holds although ``var_source`` survives: a Param on a dim that the
+    frame added made :func:`_bake_map_before_mul` join it.  A consumer of
+    ``lazy`` must not join them again; a rebuild from ``var_source`` must
+    (:func:`_rebuild_map_frames`).
+
     ``sum_block_meta`` — opt-in :class:`SumBlockMeta` snapshot of the
     pre-Sum reconstruction recipe, set ONLY on the term returned by a
     block-eligible :func:`Sum` reduction (Phase C-2).  Captures the
@@ -3213,6 +3416,7 @@ class _Term:
         "coef_scalar",
         "where_frames",
         "where_map_frames",
+        "baked_map_frames",
         "sum_block_meta",
         "shared_cols",
     )
@@ -3228,6 +3432,7 @@ class _Term:
         where_map_frames: tuple[tuple[pl.LazyFrame, frozenset[str]], ...] | None = None,
         sum_block_meta: SumBlockMeta | None = None,
         shared_cols: bool = False,
+        baked_map_frames: tuple[tuple[pl.LazyFrame, frozenset[str]], ...] | None = None,
     ):
         if isinstance(lazy, pl.DataFrame):
             lazy = lazy.lazy()
@@ -3256,6 +3461,7 @@ class _Term:
             self.where_map_frames = None
         else:
             self.where_map_frames = tuple(where_map_frames)
+        self.baked_map_frames = tuple(baked_map_frames) if baked_map_frames else None
         # Inert Phase C-2 reconstruction recipe; read nowhere yet.
         self.sum_block_meta = sum_block_meta
         # True when the term's columns may repeat over its rows: it comes from a Var whose rows share
@@ -3389,6 +3595,7 @@ class Expr:
                         coef_scalar=t.coef_scalar * s,
                         where_frames=t.where_frames,
                         where_map_frames=t.where_map_frames,
+                        baked_map_frames=t.baked_map_frames,
                         # D1: a constant scalar folds into the recipe's
                         # ``coef_scalar`` exactly as it folds into
                         # ``_Term.coef_scalar`` (the walk seeds
@@ -3411,7 +3618,7 @@ class Expr:
             psrc_other = scalar._sources_for_propagation()
             new = []
             for t in self.terms:
-                use_lazy, use_dims, out_where_map_frames = _bake_map_before_mul(t, scalar.dims)
+                use_lazy, use_dims, out_map, out_baked = _bake_map_before_mul(t, scalar.dims)
                 # ``use_lazy`` may not physically carry every entry of
                 # ``use_dims`` when extras are still deferred — compute
                 # ``shared`` and the final ``.select`` against the
@@ -3451,7 +3658,8 @@ class Expr:
                         var_source=t.var_source,
                         coef_scalar=t.coef_scalar * scalar._value_scalar,
                         where_frames=t.where_frames,
-                        where_map_frames=out_where_map_frames,
+                        where_map_frames=out_map,
+                        baked_map_frames=out_baked,
                         sum_block_meta=fwd_meta,
                         shared_cols=_term_shares_cols(t),
                     )
@@ -3468,7 +3676,7 @@ class Expr:
             psrc_other = other._sources_for_propagation()
             new = []
             for t in self.terms:
-                use_lazy, use_dims, out_where_map_frames = _bake_map_before_mul(t, other.dims)
+                use_lazy, use_dims, out_map, out_baked = _bake_map_before_mul(t, other.dims)
                 lazy_cols = set(use_lazy.collect_schema().names())
                 shared = [d for d in use_dims if d in other.dims and d in lazy_cols]
                 new_dims = tuple(dict.fromkeys(tuple(use_dims) + other.dims))
@@ -3500,7 +3708,8 @@ class Expr:
                         var_source=t.var_source,
                         coef_scalar=t.coef_scalar / other._value_scalar,
                         where_frames=t.where_frames,
-                        where_map_frames=out_where_map_frames,
+                        where_map_frames=out_map,
+                        baked_map_frames=out_baked,
                         sum_block_meta=fwd_meta,
                         shared_cols=_term_shares_cols(t),
                     )
@@ -3679,8 +3888,9 @@ def Lag(var, lag_frame: pl.DataFrame, time_dim: str, lag_col: str) -> Expr:
         # changes row identity (time-shift) so the filter must be
         # applied first.  Both pure-filter and map-effect frames bake
         # here; the map-effect bake extends the term's dims with extras.
-        t_lazy = _apply_where_frames(t.lazy, t.dims, t.where_frames)
-        t_lazy, term_dims = _apply_where_map_frames(t_lazy, t.dims, t.where_map_frames)
+        t_lazy, term_dims = _apply_deferred_wheres(
+            t.lazy, t.dims, t.where_frames, t.where_map_frames
+        )
         carry = [c for c in lag_cols if c in term_dims and c != time_dim and c != lag_col]
         lagged = t_lazy.rename({time_dim: "_lag_src"})
         # Align Enum dtypes on the carry columns (symmetric keys) and on
@@ -3737,8 +3947,10 @@ def Where(expr, frame: pl.DataFrame) -> Expr:
     overlap any pending extras (correctness); otherwise the deferral
     propagates through.
 
-    Set ``POLAR_HIGH_DISABLE_WHERE_PUSHDOWN=1`` to recover today's
-    behaviour (eager join + clear metadata) verbatim for BOTH branches.
+    A baked frame stays in the term's recipe (``baked_map_frames``).
+
+    Set ``POLAR_HIGH_DISABLE_WHERE_PUSHDOWN=1`` for an eager join with
+    cleared metadata in BOTH branches.
     """
     if isinstance(expr, Var):
         expr = expr.to_expr()
@@ -3757,15 +3969,19 @@ def Where(expr, frame: pl.DataFrame) -> Expr:
         shared = [c for c in frame_cols if c in term_cols]
         extra = tuple(c for c in frame_cols if c not in term_cols)
         if disabled:
-            # Safety fallback: today's verbatim behaviour — eager
-            # inner-join + clear all leaf-rebuild metadata.  Latent
-            # ``shared==[] and extras!=()`` bug preserved verbatim too
-            # (no cross-join), since this branch's job is to recover
-            # exact prior semantics.
+            # Safety fallback: join at once and clear all leaf-rebuild
+            # metadata, with the rows of the deferred path: a pure filter is
+            # a semi-join (:func:`_apply_where_frames`), a frame that adds
+            # dims an inner join, or a cross join without a common column
+            # (:func:`_apply_where_map_frames`).
             f = t.lazy
-            if shared:
+            if not extra:
+                f = _apply_where_frames(f, t.dims, (frame_lf,))
+            elif shared:
                 f, frame_lf_a = _align_enum_join_keys(f, frame_lf, shared)
                 f = f.join(frame_lf_a, on=shared, how="inner")
+            else:
+                f = f.join(frame_lf, how="cross")
             new.append(
                 _Term(
                     f,
@@ -3810,6 +4026,7 @@ def Where(expr, frame: pl.DataFrame) -> Expr:
                     coef_scalar=t.coef_scalar,
                     where_frames=t.where_frames,
                     where_map_frames=prev_map + ((frame_lf, frozenset(extra)),),
+                    baked_map_frames=t.baked_map_frames,
                     sum_block_meta=fwd_meta,
                     shared_cols=_term_shares_cols(t),
                 )
@@ -3832,6 +4049,7 @@ def Where(expr, frame: pl.DataFrame) -> Expr:
                     coef_scalar=t.coef_scalar,
                     where_frames=t.where_frames,
                     where_map_frames=t.where_map_frames,
+                    baked_map_frames=t.baked_map_frames,
                     sum_block_meta=t.sum_block_meta,
                     shared_cols=_term_shares_cols(t),
                 )
@@ -3854,6 +4072,7 @@ def Where(expr, frame: pl.DataFrame) -> Expr:
                 coef_scalar=t.coef_scalar,
                 where_frames=prev + (frame_lf,),
                 where_map_frames=t.where_map_frames,
+                baked_map_frames=t.baked_map_frames,
                 sum_block_meta=fwd_meta,
                 shared_cols=_term_shares_cols(t),
             )
@@ -3909,12 +4128,14 @@ def Sum(expr, over: tuple[str, ...] | str | None = None, where: pl.DataFrame | N
         # at the leaf level.  Pure-filter frames first (semi-join), then
         # map-effect frames (inner-join, dim-extending) — the latter
         # produces the extras columns that ``term_dims`` claims.
-        f = _apply_where_frames(t.lazy, t.dims, t.where_frames)
-        f, term_dims = _apply_where_map_frames(f, t.dims, t.where_map_frames)
+        f, term_dims = _apply_deferred_wheres(t.lazy, t.dims, t.where_frames, t.where_map_frames)
+        meta_where_frames = t.where_frames
         if where_lf is not None:
             shared = [c for c in where_cols if c in term_dims]
             if shared:
                 where_sub = where_lf.select(shared).unique()
+                # The block-COO recipe does not start from ``f``: it needs this filter too.
+                meta_where_frames = (t.where_frames or ()) + (where_sub,)
                 f, where_sub = _align_enum_join_keys(f, where_sub, shared)
                 f = f.join(where_sub, on=shared, how="inner")
         keep = tuple(d for d in term_dims if d not in over)
@@ -3940,7 +4161,7 @@ def Sum(expr, over: tuple[str, ...] | str | None = None, where: pl.DataFrame | N
                 var_source=t.var_source,
                 param_sources=tuple(t.param_sources),
                 coef_scalar=t.coef_scalar,
-                where_frames=t.where_frames,
+                where_frames=meta_where_frames,
                 where_map_frames=t.where_map_frames,
                 reduce_dims=tuple(over),
                 keep=keep,
@@ -5497,13 +5718,8 @@ class Problem:
                             # Reduced-``term.lazy`` fallback (identical to the
                             # final else arm): bake any deferred filters, then
                             # the row_index semi-join + inner-join.
-                            term_lazy_filtered = _apply_where_frames(
-                                term.lazy, term.dims, term.where_frames
-                            )
-                            term_lazy_filtered, _ = _apply_where_map_frames(
-                                term_lazy_filtered,
-                                term.dims,
-                                term.where_map_frames,
+                            term_lazy_filtered, _ = _apply_deferred_wheres(
+                                term.lazy, term.dims, term.where_frames, term.where_map_frames
                             )
                             rl_a, tl_a = _align_enum_join_keys(row_index_lf, term_lazy_filtered, on)
                             keys_lazy = rl_a.select(on).unique()
@@ -5520,7 +5736,7 @@ class Problem:
                             on,
                             coef_scalar=term.coef_scalar,
                             where_frames=term.where_frames,
-                            where_map_frames=term.where_map_frames,
+                            where_map_frames=_rebuild_map_frames(term),
                         ).select("_rid", "col_id", "coef")
                         if _profile:
                             _cm_emit(
@@ -5536,11 +5752,8 @@ class Problem:
                         # since prune-down isn't firing here.  Pure-filter
                         # first, then map-effect (dim-extending) so the
                         # plan carries the extras columns ``on`` may need.
-                        term_lazy_filtered = _apply_where_frames(
-                            term.lazy, term.dims, term.where_frames
-                        )
-                        term_lazy_filtered, _ = _apply_where_map_frames(
-                            term_lazy_filtered, term.dims, term.where_map_frames
+                        term_lazy_filtered, _ = _apply_deferred_wheres(
+                            term.lazy, term.dims, term.where_frames, term.where_map_frames
                         )
                         rl_a, tl_a = _align_enum_join_keys(row_index_lf, term_lazy_filtered, on)
                         keys_lazy = rl_a.select(on).unique()
@@ -5742,8 +5955,9 @@ class Problem:
             # bakes both slots, so this is a defensive no-op on the
             # production path — but it keeps the bake-before-consume
             # invariant uniform across every ``term.lazy`` consumer.
-            _obj_lazy = _apply_where_frames(t.lazy, t.dims, t.where_frames)
-            _obj_lazy, _ = _apply_where_map_frames(_obj_lazy, t.dims, t.where_map_frames)
+            _obj_lazy, _ = _apply_deferred_wheres(
+                t.lazy, t.dims, t.where_frames, t.where_map_frames
+            )
             f = collect_in_join_order(_obj_lazy)
             if f.height == 0:
                 del f
@@ -6498,8 +6712,9 @@ class Problem:
         for t in self._obj_terms:
             # Defensive bake-before-consume (see _build_canonical_matrix
             # objective loop) — Sum(over=None) already bakes both slots.
-            _obj_lazy = _apply_where_frames(t.lazy, t.dims, t.where_frames)
-            _obj_lazy, _ = _apply_where_map_frames(_obj_lazy, t.dims, t.where_map_frames)
+            _obj_lazy, _ = _apply_deferred_wheres(
+                t.lazy, t.dims, t.where_frames, t.where_map_frames
+            )
             f = collect_in_join_order(_obj_lazy)
             cids = f["col_id"].to_numpy()
             vals = f["coef"].to_numpy()
@@ -7042,13 +7257,8 @@ class Problem:
                             # Reduced-``term.lazy`` fallback (identical to
                             # the final else arm): bake deferred filters,
                             # then the row_index semi-join + inner-join.
-                            term_lazy_filtered = _apply_where_frames(
-                                term.lazy, term.dims, term.where_frames
-                            )
-                            term_lazy_filtered, _ = _apply_where_map_frames(
-                                term_lazy_filtered,
-                                term.dims,
-                                term.where_map_frames,
+                            term_lazy_filtered, _ = _apply_deferred_wheres(
+                                term.lazy, term.dims, term.where_frames, term.where_map_frames
                             )
                             rl_a, tl_a = _align_enum_join_keys(row_index_lf, term_lazy_filtered, on)
                             keys_lazy = rl_a.select(on).unique()
@@ -7065,7 +7275,7 @@ class Problem:
                             on,
                             coef_scalar=term.coef_scalar,
                             where_frames=term.where_frames,
-                            where_map_frames=term.where_map_frames,
+                            where_map_frames=_rebuild_map_frames(term),
                         ).select("_rid", "col_id", "coef")
                         if _sp_on:
                             _sp_emit(
@@ -7080,11 +7290,8 @@ class Problem:
                         # semi-join — fallback path applies them since
                         # prune-down isn't firing here.  Pure-filter then
                         # map-effect (dim-extending).
-                        term_lazy_filtered = _apply_where_frames(
-                            term.lazy, term.dims, term.where_frames
-                        )
-                        term_lazy_filtered, _ = _apply_where_map_frames(
-                            term_lazy_filtered, term.dims, term.where_map_frames
+                        term_lazy_filtered, _ = _apply_deferred_wheres(
+                            term.lazy, term.dims, term.where_frames, term.where_map_frames
                         )
                         rl_a, tl_a = _align_enum_join_keys(row_index_lf, term_lazy_filtered, on)
                         # Semi-join + streaming pattern, mirroring write_mps
@@ -10316,13 +10523,8 @@ class WarmProblem:
                             # the final else arm (bake deferred filters, then
                             # the row_index semi-join + inner-join carrying
                             # ``*term.dims`` for the tracker re-join).
-                            term_lazy_filtered = _apply_where_frames(
-                                term.lazy, term.dims, term.where_frames
-                            )
-                            term_lazy_filtered, _ = _apply_where_map_frames(
-                                term_lazy_filtered,
-                                term.dims,
-                                term.where_map_frames,
+                            term_lazy_filtered, _ = _apply_deferred_wheres(
+                                term.lazy, term.dims, term.where_frames, term.where_map_frames
                             )
                             rl_a, tl_a = _align_enum_join_keys(row_index_lf, term_lazy_filtered, on)
                             keys_lazy = rl_a.select(on).unique()
@@ -10339,7 +10541,7 @@ class WarmProblem:
                             on,
                             coef_scalar=term.coef_scalar,
                             where_frames=term.where_frames,
-                            where_map_frames=term.where_map_frames,
+                            where_map_frames=_rebuild_map_frames(term),
                         ).select("_rid", "col_id", "coef", *term.dims)
                         if _sp_on:
                             _sp_emit(
@@ -10355,11 +10557,8 @@ class WarmProblem:
                         # prune-down isn't firing here.  Pure-filter then
                         # map-effect (dim-extending), so ``*term.dims``
                         # (which now includes any extras) is satisfied.
-                        term_lazy_filtered = _apply_where_frames(
-                            term.lazy, term.dims, term.where_frames
-                        )
-                        term_lazy_filtered, _ = _apply_where_map_frames(
-                            term_lazy_filtered, term.dims, term.where_map_frames
+                        term_lazy_filtered, _ = _apply_deferred_wheres(
+                            term.lazy, term.dims, term.where_frames, term.where_map_frames
                         )
                         rl_a, tl_a = _align_enum_join_keys(row_index_lf, term_lazy_filtered, on)
                         keys_lazy = rl_a.select(on).unique()

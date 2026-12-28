@@ -768,8 +768,7 @@ def _ranges_via_streaming(problem: Any, config: ScalingConfig) -> RangeReport:
     from ..engine import Param as _Param
     from ..engine import _align_enum_join_keys as _align
     from ..engine import (
-        _apply_where_frames,
-        _apply_where_map_frames,
+        _apply_deferred_wheres,
         _block_coo_classify,
         _block_coo_disabled,
         _emit_block_coo_path,
@@ -806,9 +805,9 @@ def _ranges_via_streaming(problem: Any, config: ScalingConfig) -> RangeReport:
         ``join(on=...)`` calls below crash with ColumnNotFoundError.
         No-op when both metadata slots are ``None`` (the common case).
         """
-        lf = _apply_where_frames(term.lazy, term.dims, term.where_frames)
-        lf, dims = _apply_where_map_frames(lf, term.dims, term.where_map_frames)
-        return lf, dims
+        return _apply_deferred_wheres(
+            term.lazy, term.dims, term.where_frames, term.where_map_frames
+        )
 
     _profile = _os.environ.get("POLAR_HIGH_RANGES_PROFILE") == "1"
     if _profile:
@@ -2027,8 +2026,7 @@ def _ranges_via_passmodel(problem: Any, config: ScalingConfig) -> RangeReport:
     # at import time for environments that don't need this fallback.
     from ..engine import (
         _abs_finite_max,
-        _apply_where_frames,
-        _apply_where_map_frames,
+        _apply_deferred_wheres,
         _floor_small_coefs,
         _objective_zero_floor,
     )
@@ -2045,8 +2043,7 @@ def _ranges_via_passmodel(problem: Any, config: ScalingConfig) -> RangeReport:
         # invariant as ``_ranges_via_streaming``.  Objective terms flow
         # through Sum(over=None) which already bakes, so this is a
         # defensive no-op in production but keeps the invariant uniform.
-        _t_lazy = _apply_where_frames(t.lazy, t.dims, t.where_frames)
-        _t_lazy, _ = _apply_where_map_frames(_t_lazy, t.dims, t.where_map_frames)
+        _t_lazy, _ = _apply_deferred_wheres(t.lazy, t.dims, t.where_frames, t.where_map_frames)
         if isinstance(_t_lazy, pl.LazyFrame):
             f = collect_streaming_in_join_order(_t_lazy)
         else:

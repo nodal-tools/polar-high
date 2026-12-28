@@ -607,7 +607,7 @@ def test_where_shared_empty_extras_nonempty():
     and the term's dims are extended.  Baking via
     :func:`_apply_where_map_frames` reproduces the eager cross-join
     (3 rows in v × 2 rows in f = 6) so the dim claim is honoured at the
-    leaf.  The disabled-pushdown path still bakes eagerly (verbatim)."""
+    leaf.  The disabled-pushdown path joins the same 6 rows eagerly."""
     from polar_high.engine import _apply_where_map_frames
 
     p = Problem()
@@ -628,16 +628,14 @@ def test_where_shared_empty_extras_nonempty():
     assert set(baked_dims) == {"x", "y"}
     assert baked_lf.collect().height == 6
 
-    # Disabled pushdown: today's verbatim behaviour for the
-    # ``shared==[] and extras!=()`` case is the latent bug preserved on
-    # purpose — the join is SKIPPED, so 'y' is claimed in dims but never
-    # produced in the lazy plan (no where_map_frames either).
+    # Disabled pushdown: the cross-join is in the lazy plan at once.
     try:
         _set_disable()
         expr_off = Where(v, f)
         t_off = expr_off.terms[0]
         assert t_off.dims == ("x", "y")
         assert t_off.where_map_frames is None
-        assert "y" not in t_off.lazy.collect_schema().names()
+        assert "y" in t_off.lazy.collect_schema().names()
+        assert t_off.lazy.collect().height == 6
     finally:
         _clear_guard()
