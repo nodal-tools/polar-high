@@ -771,6 +771,8 @@ def _ranges_via_streaming(problem: Any, config: ScalingConfig) -> RangeReport:
         _apply_deferred_wheres,
         _block_coo_classify,
         _block_coo_disabled,
+        _dense_blocks,
+        _dense_values,
         _emit_block_coo_path,
         _sum_block_coo_classify,
         _sum_is_relabel,
@@ -976,10 +978,11 @@ def _ranges_via_streaming(problem: Any, config: ScalingConfig) -> RangeReport:
         # ``n == n_lead * n_dense``.  No deferred Where can carve an RHS
         # chain (Params carry no where_frames), so the sort + this count is
         # the full sufficient test — same reasoning as the LHS builder.
-        n_dense = over_grid.select(dense_dims).n_unique() if dense_dims else 1
-        n_lead = over_grid.select(non_dense_dims).n_unique() if non_dense_dims else 1
-        if n != n_lead * n_dense:
+        blocks = _dense_blocks(over_grid, non_dense_dims, dense_dims)
+        if blocks is None:
             return None
+        n_lead, dense_labels = blocks
+        n_dense = dense_labels.height
 
         coef = np.full(n, float(rhs_param._value_scalar), dtype=np.float64)
         non_dense_set = set(non_dense_dims)
@@ -1031,10 +1034,11 @@ def _ranges_via_streaming(problem: Any, config: ScalingConfig) -> RangeReport:
 
             elif has_dense and not has_lead and shared == dense_dims:
                 # dense-only: one dense vector shared by every block; tile.
-                atomic_df = collect_in_join_order(atomic.lazy).sort(dense_dims)
-                if atomic_df.height != n_dense:
+                dense_vals = _dense_values(
+                    collect_in_join_order(atomic.lazy), dense_labels, dense_dims
+                )
+                if dense_vals is None:
                     return None
-                dense_vals = atomic_df["value"].to_numpy().astype(np.float64, copy=False)
                 tiled = np.tile(dense_vals, n_lead)
                 if direction >= 0:
                     coef = coef * tiled
@@ -1165,10 +1169,11 @@ def _ranges_via_streaming(problem: Any, config: ScalingConfig) -> RangeReport:
         # block holds the full, identically-ordered dense set) iff
         # ``n == n_lead * n_dense`` on the pre-sorted seed (no where_frames
         # to carve it — guarded above).
-        n_dense = seed.select(dense_dims).n_unique() if dense_dims else 1
-        n_lead = seed.select(non_dense_dims).n_unique() if non_dense_dims else 1
-        if n != n_lead * n_dense:
+        blocks = _dense_blocks(seed, non_dense_dims, dense_dims)
+        if blocks is None:
             return None
+        n_lead, dense_labels = blocks
+        n_dense = dense_labels.height
 
         coef = np.full(n, float(meta.coef_scalar), dtype=np.float64)
         non_dense_set = set(non_dense_dims)
@@ -1203,10 +1208,11 @@ def _ranges_via_streaming(problem: Any, config: ScalingConfig) -> RangeReport:
                     coef = coef / repeated
 
             elif has_dense and not has_lead and shared == dense_dims:
-                atomic_df = collect_in_join_order(atomic.lazy).sort(dense_dims)
-                if atomic_df.height != n_dense:
+                dense_vals = _dense_values(
+                    collect_in_join_order(atomic.lazy), dense_labels, dense_dims
+                )
+                if dense_vals is None:
                     return None
-                dense_vals = atomic_df["value"].to_numpy().astype(np.float64, copy=False)
                 tiled = np.tile(dense_vals, n_lead)
                 if direction >= 0:
                     coef = coef * tiled

@@ -91,6 +91,8 @@ from ..engine import (
     _build_block_coo_plan,
     _build_lhs_pruned_plan,
     _build_sum_block_coo_plan,
+    _dense_blocks,
+    _dense_values,
     _div_by_scalar,
     _emit_block_coo_path,
     _rebuild_map_frames,
@@ -1223,11 +1225,11 @@ class _Hoist:
       frame).  Verifying it once per term, not once per batch, removes the
       single biggest O(n²) term (a full-frame collect + ``is_sorted`` scan
       per batch).
-    * ``dense_param_vectors`` — ``{id(atomic): sorted-dense value array}``
+    * ``dense_param_frames`` — ``{id(atomic): sorted Param frame}``
       for every dense-only Param (``shared == dense_dims``).  Each such
       vector is tiled identically onto every block of every batch, so it is
       collected ONCE and threaded into the engine builders via their
-      ``dense_param_vectors`` kwarg (they tile the cached buffer instead of
+      ``dense_param_frames`` kwarg (they read the cached frame instead of
       re-running ``atomic.lazy.collect().sort()``).
     * ``col_seed`` / ``col_coef`` (column / objective mode ONLY) — the whole
       Var seed and its whole-frame ``(col_id, coef)`` product, computed once
@@ -1240,7 +1242,7 @@ class _Hoist:
     Everything held here is column / low-dim scale, NOT the wide product:
 
     * ``spec`` is a tiny dict; ``verified`` is a bool.
-    * ``dense_param_vectors`` holds one array of length ``n_dense`` per
+    * ``dense_param_frames`` holds one frame of ``n_dense`` rows per
       dense-only Param — the dense suffix cardinality (e.g. ``|d|·|t|``),
       bounded and shared across all blocks, NOT ``n_lead · n_dense``.
     * ``col_seed`` / ``col_coef`` are column-scale (one entry per Var cell =
@@ -1256,7 +1258,7 @@ class _Hoist:
         "mode",
         "spec",
         "verified",
-        "dense_param_vectors",
+        "dense_param_frames",
         "col_coef_cids",
         "col_coef",
         "col_coef_order",
@@ -1266,7 +1268,7 @@ class _Hoist:
         self.mode = mode
         self.spec: dict | None = None
         self.verified = False
-        self.dense_param_vectors: dict[int, np.ndarray] | None = None
+        self.dense_param_frames: dict[int, pl.DataFrame] | None = None
         # Column / objective mode: the whole-frame (col_id, coef) product
         # (one entry per LP column) + a sort order over col_id for the
         # per-batch positional lookup.  None in constraint / param-only mode.
@@ -1275,33 +1277,31 @@ class _Hoist:
         self.col_coef_order: np.ndarray | None = None
 
 
-def _dense_param_vectors(
+def _dense_param_frames(
     param_sources: Sequence[tuple[Param, int]],
     var_dims: Sequence[str],
     dense_dims: Sequence[str],
-) -> dict[int, np.ndarray]:
-    """Collect, ONCE, the sorted-by-``dense_dims`` value array for every
+) -> dict[int, pl.DataFrame]:
+    """Collect, ONCE, the sorted-by-``dense_dims`` frame of every
     dense-only Param in the chain (``shared == dense_dims``).
 
     These are precisely the Params the engine builders tile across blocks in
-    their dense-only case; the vector is batch-invariant, so we collect it
-    here once and thread it via ``dense_param_vectors``.  Params that are not
+    their dense-only case; the frame is batch-invariant, so we collect it
+    here once and thread it via ``dense_param_frames``.  Params that are not
     dense-only (lead-only, lead+dense, scalar, foreign) are skipped — the
     builder handles them per-batch via its other (cheap, batch-keyed) cases.
-    A Param whose collect does not yield a clean dense vector is omitted, so
-    the builder falls back to its inline collect (and its own length guard).
+    The builder compares the labels with those of its batch.
     """
     dense_list = list(dense_dims)
     var_list = list(var_dims)
-    out: dict[int, np.ndarray] = {}
+    out: dict[int, pl.DataFrame] = {}
     for atomic, _direction in param_sources:
         shared = [d for d in var_list if d in atomic.dims]
         if shared != dense_list:
             continue
         if id(atomic) in out:
             continue
-        atomic_df = collect_in_join_order(atomic.lazy).sort(dense_list)
-        out[id(atomic)] = atomic_df["value"].to_numpy().astype(np.float64, copy=False)
+        out[id(atomic)] = collect_in_join_order(atomic.lazy).sort(dense_list)
     return out
 
 
@@ -1351,7 +1351,7 @@ def _build_constraint_batch_triple(
     # ``hoist.spec`` was classified ONCE per term (batch-invariant); the
     # dense-axis sort contract was verified ONCE (``hoist.verified``); the
     # dense-only Param vectors were collected ONCE
-    # (``hoist.dense_param_vectors``).  This builder only does the bounded,
+    # (``hoist.dense_param_frames``).  This builder only does the bounded,
     # batch-keyed chain build here.
     spec = hoist.spec
 
@@ -1367,7 +1367,7 @@ def _build_constraint_batch_triple(
                 recipe.coef_scalar,
                 recipe.where_frames,
                 spec,
-                dense_param_vectors=hoist.dense_param_vectors,
+                dense_param_frames=hoist.dense_param_frames,
             )
     else:
         meta = recipe.sum_block_meta
@@ -1380,7 +1380,7 @@ def _build_constraint_batch_triple(
                     meta,
                     keep_on,
                     spec,
-                    dense_param_vectors=hoist.dense_param_vectors,
+                    dense_param_frames=hoist.dense_param_frames,
                 )
             except _SumBlockCooFallback:
                 df = None
@@ -1490,7 +1490,7 @@ def _column_whole_product(
     seed: pl.DataFrame,
     recipe: CoefWalkRecipe,
     spec: dict | None,
-    dense_param_vectors: dict[int, np.ndarray] | None,
+    dense_param_frames: dict[int, pl.DataFrame] | None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute the WHOLE-frame ``(col_id, coef)`` per-cell product for a
     *column* spine (objective / bare-Var) ONCE, in seed order.
@@ -1501,7 +1501,7 @@ def _column_whole_product(
     col_id)``) to :func:`_build_block_coo_plan` as the identity row_index
     (``on = var.dims`` — each seed row maps to itself), so the builder emits
     one ``(col_id, coef)`` per Var cell.  The dense-only Param vectors are
-    threaded in pre-collected (``dense_param_vectors``) so even this single
+    threaded in pre-collected (``dense_param_frames``) so even this single
     whole-frame build does no redundant collect.
 
     Returns ``(col_id, coef)`` numpy arrays paired index-for-index, one
@@ -1585,7 +1585,7 @@ def _column_whole_product(
             recipe.coef_scalar,
             recipe.where_frames,
             spec,
-            dense_param_vectors=dense_param_vectors,
+            dense_param_frames=dense_param_frames,
         )
     if df is None:
         df = _lhs_prune_down_collect(row_index.lazy(), axis_cols, recipe)
@@ -1650,7 +1650,7 @@ def _build_param_only_batch_triple(
     axis_cols: list[str],
     recipe: CoefWalkRecipe,
     dense_axes: tuple[str, ...] | None,
-    dense_param_vectors: dict[int, np.ndarray] | None = None,
+    dense_param_frames: dict[int, pl.DataFrame] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build the ``(_rid, coef)`` triple for ONE batch of a Var-LESS
     (Param-only) constraint chain — the RHS Param-product readout.
@@ -1690,7 +1690,7 @@ def _build_param_only_batch_triple(
         zi = np.empty(0, dtype=np.int64)
         return zi, zi, z
 
-    coef = _param_only_positional(batch_over, axis_cols, recipe, dense_axes, dense_param_vectors)
+    coef = _param_only_positional(batch_over, axis_cols, recipe, dense_axes, dense_param_frames)
     if coef is not None:
         # Positional build keeps the batch's row order, so ``_rid`` pairs
         # index-for-index with ``coef``.
@@ -1707,7 +1707,7 @@ def _param_only_positional(
     axis_cols: list[str],
     recipe: CoefWalkRecipe,
     dense_axes: tuple[str, ...] | None,
-    dense_param_vectors: dict[int, np.ndarray] | None = None,
+    dense_param_frames: dict[int, pl.DataFrame] | None = None,
 ) -> np.ndarray | None:
     """Positional Param-only product over the batch ``over`` slice — the
     reuse of ``_rhs_chain_bounded_coef``'s three alignment cases.
@@ -1718,9 +1718,9 @@ def _param_only_positional(
     always safe — a false decline only changes which (byte-identical) build
     produces the batch.
 
-    ``dense_param_vectors`` is the hoisted ``{id(atomic): sorted-dense value
-    array}`` cache (batch-invariant); the dense-only case tiles the cached
-    buffer instead of re-running ``atomic.lazy.collect().sort()`` per batch.
+    ``dense_param_frames`` is the hoisted ``{id(atomic): sorted Param
+    frame}`` cache (batch-invariant); the dense-only case reads the cached
+    frame instead of re-running ``atomic.lazy.collect().sort()`` per batch.
     """
     if not dense_axes or _block_coo_disabled():
         return None
@@ -1743,10 +1743,11 @@ def _param_only_positional(
     _verify_dense_sorted(batch_over, non_dense_dims, dense_dims, None)
 
     n = int(batch_over.height)
-    n_dense = batch_over.select(dense_dims).n_unique() if dense_dims else 1
-    n_lead = batch_over.select(non_dense_dims).n_unique() if non_dense_dims else 1
-    if n != n_lead * n_dense:
+    blocks = _dense_blocks(batch_over, non_dense_dims, dense_dims)
+    if blocks is None:
         return None
+    n_lead, dense_labels = blocks
+    n_dense = dense_labels.height
 
     coef = np.full(n, float(recipe.coef_scalar), dtype=np.float64)
     non_dense_set = set(non_dense_dims)
@@ -1790,17 +1791,13 @@ def _param_only_positional(
                 coef = coef / repeated
 
         elif has_dense and not has_lead and shared == dense_dims:
-            # Dense-only: the sorted dense vector is batch-invariant — use the
-            # hoisted buffer when present, else collect+sort inline.
-            dense_vals = (
-                dense_param_vectors.get(id(atomic)) if dense_param_vectors is not None else None
-            )
+            # Dense-only: the Param is batch-invariant — use the hoisted frame
+            # when present — but its labels must be those of this batch.
+            atomic_df = (dense_param_frames or {}).get(id(atomic))
+            if atomic_df is None:
+                atomic_df = collect_in_join_order(atomic.lazy)
+            dense_vals = _dense_values(atomic_df, dense_labels, dense_dims)
             if dense_vals is None:
-                atomic_df = collect_in_join_order(atomic.lazy).sort(dense_dims)
-                if atomic_df.height != n_dense:
-                    return None
-                dense_vals = atomic_df["value"].to_numpy().astype(np.float64, copy=False)
-            elif dense_vals.size != n_dense:
                 return None
             tiled = np.tile(dense_vals, n_lead)
             if direction >= 0:
@@ -1957,7 +1954,7 @@ def _precompute_hoist(
         # verified per batch, O(batch)); hoist only the dense-only Param
         # vectors keyed by the over-grid dense suffix.
         if dense_axes:
-            hoist.dense_param_vectors = _dense_param_vectors(
+            hoist.dense_param_frames = _dense_param_frames(
                 recipe.param_sources, axis_cols, list(dense_axes)
             )
         return hoist
@@ -1994,7 +1991,7 @@ def _precompute_hoist(
         hoist.verified = True
         # --- Collect the dense-only Param vectors ONCE.
         var_dims = spec["var_dims"]
-        hoist.dense_param_vectors = _dense_param_vectors(
+        hoist.dense_param_frames = _dense_param_frames(
             recipe.param_sources, var_dims, spec["dense_dims"]
         )
 
@@ -2003,7 +2000,7 @@ def _precompute_hoist(
     # fires (the verify above has run) and the prune-down fallback otherwise.
     if mode == "column":
         seed = annotated  # the objective spine IS the whole Var seed
-        col_cids, col_coef = _column_whole_product(seed, recipe, spec, hoist.dense_param_vectors)
+        col_cids, col_coef = _column_whole_product(seed, recipe, spec, hoist.dense_param_frames)
         hoist.col_coef_cids = col_cids
         hoist.col_coef = col_coef
         hoist.col_coef_order = np.argsort(col_cids, kind="stable")
@@ -2127,7 +2124,7 @@ def bounded_coefficient_walk(
             rid, cid, coef = _build_column_batch_triple(batch, recipe, hoist)
         elif recipe.param_only:
             rid, cid, coef = _build_param_only_batch_triple(
-                batch, axis_cols, recipe, dense_axes, hoist.dense_param_vectors
+                batch, axis_cols, recipe, dense_axes, hoist.dense_param_frames
             )
         else:
             rid, cid, coef = _build_constraint_batch_triple(batch, axis_cols, recipe, hoist)

@@ -13,7 +13,7 @@ many-row spine) and assert:
 
 * ``_verify_dense_sorted`` fires EXACTLY ONCE regardless of how many batches
   the walk runs (1 vs many) — the single biggest O(n²) term.
-* the dense-only Param vectors are collected ONCE (``_dense_param_vectors``
+* the dense-only Param vectors are collected ONCE (``_dense_param_frames``
   called once) and threaded into the engine builders (the cache is
   non-empty), so the builders never re-collect them per batch.
 * (column mode) the whole-frame product is computed ONCE
@@ -215,7 +215,7 @@ def _run_counted(monkeypatch, spine, recipe, scale, *, batch_rows, dense_axes):
     # genuinely exercised — that is the path whose O(n^2) we are pinning.
     monkeypatch.setenv("POLAR_HIGH_BLOCK_COO_MIN_DENSE", "1")
     verify_spy = _Counter(eng._verify_dense_sorted)
-    dpv_spy = _Counter(cw._dense_param_vectors)
+    dpv_spy = _Counter(cw._dense_param_frames)
     colprod_spy = _Counter(cw._column_whole_product)
     con_spy = _Counter(cw._build_constraint_batch_triple)
     col_spy = _Counter(cw._build_column_batch_triple)
@@ -224,7 +224,7 @@ def _run_counted(monkeypatch, spine, recipe, scale, *, batch_rows, dense_axes):
     # Patch the names the walk module resolves at call time.
     monkeypatch.setattr(eng, "_verify_dense_sorted", verify_spy)
     monkeypatch.setattr(cw, "_verify_dense_sorted", verify_spy)
-    monkeypatch.setattr(cw, "_dense_param_vectors", dpv_spy)
+    monkeypatch.setattr(cw, "_dense_param_frames", dpv_spy)
     monkeypatch.setattr(cw, "_column_whole_product", colprod_spy)
     monkeypatch.setattr(cw, "_build_constraint_batch_triple", con_spy)
     monkeypatch.setattr(cw, "_build_column_batch_triple", col_spy)

@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!--changelog-start-->
 
+## [3.17.0] — Unreleased
+
+### Behaviour changes for existing users
+
+- **`WarmProblem.update_param` raises a `ValueError` where it cannot give the
+  right coefficients.**  Before, it did nothing, without an error, and the
+  next solve used the old values.  It raises for a declared Param
+  - that a `Sum` runs over: `Sum(v * param(t), over="t")`,
+  - in a term without dims,
+  - that shares its name with another Param of other dims, or
+  - inside a `Lag` that looks at several steps,
+
+  when an LP cell therefore does not tell which value of the Param it has.
+  The LP stays as it is.  What to do: build the `Problem` again with the new
+  values.  When all old values of the Param were equal, a number is still
+  accepted: `update_param(name, 5.0)`.
+- **`WarmProblem.update_param` of a Param inside a `Lag`**,
+  `Lag(v * param, ...)`, gives other coefficients than before: the new value
+  is taken at the step that the lag frame points to, as in the build.
+  Before, it was taken at the step of the row, which was wrong.
+
+### Fixed
+
+- **A wrong LP without an error: a Param on exactly the `dense_axes`** was
+  matched to the Var by the number of its rows; the labels were not compared.
+  A Param with as many steps as the Var has in the constraint, but other
+  steps, put its values on the wrong steps.  So did a Param with the same
+  steps when its labels sort differently (an Enum with `t9` before `t10`
+  against strings).  They are now matched by label:
+  a step without a partner has no coefficient, as without `dense_axes`.
+  A Var frame that repeats a key could be misread in the same way.  The
+  ranges that autoscaling reads had the same fault.  Since 2.4.0.
+- **`WarmProblem.update_rhs` and `update_obj_coef` could put values on the
+  wrong rows or columns without an error.**  When the first Param given to
+  a constraint or variable had its rows in the order of the model, every
+  later one was taken to have the same labels in the same order.  A later
+  Param with reordered or shifted labels (a rolled time axis) was written
+  by position.  The labels are now compared in every call.
+
 ## [3.16.2] — 2026-12-28
 
 ### Fixed
