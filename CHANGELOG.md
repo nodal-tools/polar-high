@@ -7,22 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!--changelog-start-->
 
-## [3.17.0] — Unreleased
+## [3.17.0] — 2026-12-28
 
 ### Behaviour changes for existing users
 
 - **`WarmProblem.update_param` raises a `ValueError` where it cannot give the
-  right coefficients.**  Before, it did nothing, without an error, and the
-  next solve used the old values.  It raises for a declared Param
+  right coefficients.**  Before, it gave no error and the next
+  solve used old or wrong values.  It raises for a declared Param
   - that a `Sum` runs over: `Sum(v * param(t), over="t")`,
-  - in a term without dims,
-  - that shares its name with another Param of other dims, or
-  - inside a `Lag` that looks at several steps,
+  - that has the time dim, inside a `Lag` that looks at several steps from
+    one row, or
+  - that shares its name with another declared Param of other dims.
 
-  when an LP cell therefore does not tell which value of the Param it has.
+  In the first two an LP cell does not tell which value of the Param it has.
   The LP stays as it is.  What to do: build the `Problem` again with the new
-  values.  When all old values of the Param were equal, a number is still
-  accepted: `update_param(name, 5.0)`.
+  values.  In the first two, when all old values of the Param were equal, a
+  number is still accepted: `update_param(name, 5.0)`.
 - **`WarmProblem.update_param` of a Param inside a `Lag`**,
   `Lag(v * param, ...)`, gives other coefficients than before: the new value
   is taken at the step that the lag frame points to, as in the build.
@@ -64,6 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later one was taken to have the same labels in the same order.  A later
   Param with reordered or shifted labels (a rolled time axis) was written
   by position.  The labels are now compared in every call.
+- **`WarmProblem.update_param` did nothing, without an error, in a term
+  without dims** (a scalar Param times a scalar variable).  It updates the
+  coefficient now.
 - **`Solution.value()` and `value_wide()` of a scalar variable (`dims=()`)
   failed under polars 2** with `InvalidOperationError: Series value, length 1
   doesn't match the DataFrame height of 0`, after a solve that had
@@ -78,6 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - the Param was 0 for a cell at the build: the cell stays 0, or
   - another term of the constraint has the same variable in the same row, as
     `v * param + v`: the cell gets the value of `v * param` alone.
+- **With highspy 1.16.1 the HiGHS option `objective_bound` has no effect in
+  MIP solves** (as noted for 3.16.2): HiGHS itself resets it.  Use another
+  version of highspy if you set this option; 1.15.1 and 1.16.0 obey it.
 
 ## [3.16.2] — 2026-12-28
 
