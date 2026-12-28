@@ -7,28 +7,29 @@ the primal solution.
 
 ```python
 sol = p.solve()
-duals = sol.constraint_dual("balance")
-# polars frame: (key, dual) — key is a comma-joined string of dim values
+duals = sol.dual("balance")
+# polars frame: (*over_columns, dual)
 ```
 
 The frame's index columns mirror the `over=` frame you supplied to
 `add_cstr`, so you can join duals against parameters or other
-solution frames directly.
+solution frames directly. A constraint without `over=` gives a one-row
+frame `(dual,)`.
+
+`sol.constraint_dual("balance")` finds the rows by name instead and
+returns `(key, dual)`, where `key` is the index as one comma-joined
+string. It scans every row name of the LP on each call, so prefer
+`dual`.
 
 ## Reduced costs (column duals)
 
 ```python
-sol.col_dual              # numpy array sized to the LP's column count
+sol.reduced_cost("v")     # polars frame: (*dims, reduced_cost)
+sol.col_dual              # the raw numpy array, one value per LP column
 ```
 
-To map this back to a specific variable's cells, join via
-`var.frame["col_id"]`:
-
-```python
-import polars as pl
-v_red = (v.frame
-         .with_columns(reduced_cost=pl.Series(sol.col_dual[v.frame["col_id"]])))
-```
+A model with integer variables has no duals: HiGHS reports zeros for
+both.
 
 ## The live HiGHS handle
 

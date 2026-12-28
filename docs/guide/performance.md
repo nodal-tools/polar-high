@@ -183,7 +183,9 @@ p.write_mps("model.mps", release=True)   # drops polar-side LP source
 constraint RHS reference is dropped before `write_mps` returns. The
 per-`Var` `col_id` frames stay alive so a caller can later reconstruct
 a `Solution` from externally-produced `col_value` / `row_dual` arrays
-(via `Solution(..., vars=dict(problem._vars), ...)`). After
+(via `Solution(..., vars=dict(problem._vars), constraints=index, ...)`,
+with `index = problem.cstr_index()` taken before the release;
+`Solution.dual` needs it). After
 `release=True` the `Problem` is in `_released` state and further
 `solve()` calls raise.
 

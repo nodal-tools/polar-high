@@ -28,6 +28,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is taken at the step that the lag frame points to, as in the build.
   Before, it was taken at the step of the row, which was wrong.
 
+### Added
+
+- **`Solution.dual(name)`**: the duals of a constraint family as
+  `(*over_columns, dual)`, with the columns, dtypes and row order of the
+  family's `over` frame.  It reads no row names, so it takes no scan of the
+  LP, works after `save_memory=True`, and keeps index values that contain a
+  comma apart.  A family without rows gives an empty frame.
+  `constraint_dual` is unchanged.
+- **`Solution.reduced_cost(var_name)`**: the reduced costs of a variable as
+  `(*dims, reduced_cost)`.
+- **`Problem.cstr_index()`** and **`Solution(constraints=)`**: the constraint
+  families in row order, for a `Solution` built from an out-of-process
+  solve; take the index before `write_mps(release=True)`.
+- **`Solution.release_frames()`**: drops the index frames of the variables
+  and constraints that a kept `Solution` holds, to free memory.  The
+  numbers (`obj`, `col_value`, `col_dual`, `row_dual`, ...) stay; `value`,
+  `value_wide`, `reduced_cost` and `dual` then raise a `RuntimeError` that
+  says so.
+
 ### Fixed
 
 - **A wrong LP without an error: a Param on exactly the `dense_axes`** was
@@ -45,6 +64,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later one was taken to have the same labels in the same order.  A later
   Param with reordered or shifted labels (a rolled time axis) was written
   by position.  The labels are now compared in every call.
+- **`Solution.value()` and `value_wide()` of a scalar variable (`dims=()`)
+  failed under polars 2** with `InvalidOperationError: Series value, length 1
+  doesn't match the DataFrame height of 0`, after a solve that had
+  succeeded.  They return the one-row frame `(value,)` again, as under
+  polars 1.
+
+### Known issues
+
+- **`WarmProblem.update_param` still gives wrong coefficients without an
+  error in two cases**, as in earlier versions.  Build the `Problem` again
+  instead of updating it when
+  - the Param was 0 for a cell at the build: the cell stays 0, or
+  - another term of the constraint has the same variable in the same row, as
+    `v * param + v`: the cell gets the value of `v * param` alone.
 
 ## [3.16.2] — 2026-12-28
 

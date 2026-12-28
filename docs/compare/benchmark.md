@@ -94,8 +94,9 @@ After return, a subsequent `Problem.solve()` raises a clear
 (the original `Highs` with its basis is gone). `Solution.col_names`
 / `row_names` are empty (HiGHS still has the names internally,
 reachable via `Solution.highs` if `keep_solver=True`); name-based
-lookups like `Solution.constraint_dual("...")` won't resolve. None
-of this matters for cold-start rolling-horizon loops or scenario
+lookups like `Solution.constraint_dual("...")` won't resolve
+(`Solution.value`, `dual` and `reduced_cost` do not use names and work).
+None of this matters for cold-start rolling-horizon loops or scenario
 sweeps where each step rebuilds the `Problem` from scratch — that
 remains the supported one-shot pattern.
 
